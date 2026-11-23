@@ -10,7 +10,7 @@
 
 #include <stdint.h>
 #include <stdio.h>
-#include <stm32f1xx_hal.h>
+
 
 #define ML_TX_BUFFER_SIZE 16
 #define ML_RX_BUFFER_SIZE 32
@@ -22,7 +22,7 @@ typedef enum {
 	ML_INVALID_PARAM = 0x02,
 	ML_FAULT         = 0x03,
 	ML_TX_BUSY       = 0x04,
-	ML_TX_ERROR       = 0x05
+	ML_TX_ERROR      = 0x05
 } ML_Status;
 
 typedef enum {
@@ -35,9 +35,11 @@ typedef enum {
 	ML_SET_VELOCITY     = 0x00,
 	ML_SET_ACCELERATION = 0x01,
 	ML_SET_DRV_MODE     = 0x02,
-	ML_INITIALIZATION   = 0x03,
+	ML_SET_LIMIT        = 0x03,
 	ML_DRIVE_START      = 0x04,
 	ML_DRIVE_STOP       = 0x05,
+	ML_ID_TELEMETRY     = 0x80,
+	ML_SET_MOTION       = 0x07
 } ML_CommandID;
 
 typedef struct {
@@ -60,14 +62,33 @@ typedef struct {
 	uint8_t STATUS;
 }ML_Telemetry;
 
+typedef struct {
+	int16_t ML_Left_Velocity_Max;
+	int16_t ML_Left_Velocity_Min;
+
+	int16_t ML_Right_Velocity_Max;
+	int16_t ML_Right_Velocity_Min;
+
+	uint16_t ML_Left_Acceleration;
+	uint16_t ML_Right_Acceleration;
+
+}ML_Limit;
+
 typedef struct{
 	ML_Command command;
 	ML_Telemetry telemetry;
-}ML_Master;
+}ML_Main;
 
 typedef struct{
 	ML_Command setPoints;
 	ML_Telemetry telemetry;
 }ML_Driver;
+
+typedef struct {
+	uint8_t buffer[ML_RX_BUFFER_SIZE];
+	uint8_t index;
+	bool receiving;
+	bool overflow;
+}ML_ProcessRX;
 
 #endif /* MOTOR_LINK_CORE_INC_MOTOR_LINK_TYPES_H_ */
