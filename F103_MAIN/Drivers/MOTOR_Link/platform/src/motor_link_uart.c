@@ -83,7 +83,8 @@ void HAL_UARTEx_RxEventCallback(UART_HandleTypeDef *huart,
 				ML_MainHandlePacket(
 					&ML_MasterInstance,
 					rxInstance.buffer,
-					len
+					len,
+					HAL_GetTick()
 				);
             }
         }

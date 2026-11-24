@@ -6,26 +6,45 @@
  */
 #include "MOTOR_Link.h"
 
-/**************************************************************
- ************ Functions for Main controller side **************
- **************************************************************/
 #define databuf_len 16
 #define databuf_overhead 2
 uint8_t databuf[databuf_len];
 uint8_t encodedbuf[databuf_len + databuf_overhead];
+uint8_t uart_tx_status;
 #define DECODED_TELEMETRY_SIZE 8
 #define DECODED_VELOCITY_SIZE 5
 #define DECODED_ACCELERATION_SIZE 5
 #define DECODED_MOTION_SIZE 9
 
-void ML_MainHandlePacket(ML_Main *main, uint8_t *packet, size_t length) {
+#define ML_TIMEOUT_MS       150U
+#define ML_INIT_INTERVAL_MS  50U
+/**************************************************************
+ ************ Functions for Main controller side **************
+ **************************************************************/
+void ML_MainHandlePacket(ML_Main *main, uint8_t *packet, size_t length, uint32_t currentTick) {
 	switch(packet[0]) {
+	case (ML_READY):
+		if (main->connection.state == ML_CONNECTING)
+		    {
+		        main->connection.state = ML_CONNECTED;
+		        main->connection.last_rx_tick = currentTick;
+		    }
+		break;
 	case (ML_ID_TELEMETRY):
-			ML_MainDecodeTelemetry(main, packet, length);
-			break;
-	default:
+		if (main->connection.state == ML_CONNECTED) {
+			main->connection.last_rx_tick = currentTick;
+		}
+
+		ML_MainDecodeTelemetry(main, packet, length);
 		break;
 	}
+}
+
+ML_Status ML_MainSendInit() {
+	databuf[0] = ML_INIT;
+	size_t encodedSize = encodeCOBS(databuf, 1, encodedbuf, 1, true);
+	ML_Status status = ML_UARTWrite(encodedbuf, encodedSize);
+	return status;
 }
 ML_Status ML_MainDecodeTelemetry(ML_Main *main,
                              uint8_t *telemetryData,
@@ -89,27 +108,67 @@ ML_Status ML_MainSetMotion(ML_Main *main) {
 	return ML_OK;
 }
 
+void ML_MainConnectionUpdate(ML_Connection *self, uint32_t currentTick) {
+	switch (self->state) {
+		case ML_DISCONNECTED:
+			self->state = ML_CONNECTING;
+			self->last_init_tick = currentTick;
+			break;
+
+		case ML_CONNECTING:
+			if (currentTick - self->last_init_tick >= ML_INIT_INTERVAL_MS) {
+				if (ML_MainSendInit() == ML_OK){
+					self->last_init_tick = currentTick;
+				}
+			}
+			break;
+
+		case ML_CONNECTED:
+			if (currentTick - self->last_rx_tick >= ML_TIMEOUT_MS) {
+				self->state = ML_DISCONNECTED;
+			}
+			break;
+	}
+}
+
+
 /**************************************************************
  ************ Functions for Driver controller side ************
  **************************************************************/
-void ML_DriverHandlePacket(ML_Driver *driver,
-                           uint8_t *packet,
-						   size_t length)
+void ML_DriverHandlePacket(ML_Driver *driver, uint8_t *packet, size_t length, uint32_t currentTick)
 {
 	switch(packet[0]) {
-	case (ML_SET_VELOCITY):
-			ML_DriverSetVelocity(driver, packet, length);
+		case ML_INIT:
+			driver->connection.state = ML_CONNECTED;
+			driver->connection.last_rx_tick = currentTick;
 			break;
-	case (ML_SET_ACCELERATION):
-			ML_DriverSetAcceleration(driver, packet, length);
+		case (ML_SET_VELOCITY):
+			if (driver->connection.state == ML_CONNECTED) {
+				ML_DriverSetVelocity(driver, packet, length);
+				driver->connection.last_rx_tick = currentTick;
+			}
 			break;
-	case (ML_SET_MOTION):
-			ML_DriverSetMotion(driver, packet, length);
+		case (ML_SET_ACCELERATION):
+			if (driver->connection.state == ML_CONNECTED) {
+				ML_DriverSetAcceleration(driver, packet, length);
+				driver->connection.last_rx_tick = currentTick;
+			}
 			break;
-	default:
-		break;
+		case (ML_SET_MOTION):
+			if (driver->connection.state == ML_CONNECTED) {
+				ML_DriverSetMotion(driver, packet, length);
+				driver->connection.last_rx_tick = currentTick;
+			}
+			break;
 	}
 }
+ML_Status ML_DriverSendReady() {
+	databuf[0] = ML_READY;
+	size_t encodedSize = encodeCOBS(databuf, 1, encodedbuf, 1, true);
+	ML_Status status = ML_UARTWrite(encodedbuf, encodedSize);
+	return status;
+}
+
 ML_Status ML_DriversendTelemetry(ML_Driver *driver) {
 	databuf[0] = ML_ID_TELEMETRY;
 	databuf[1] = (uint8_t)(driver->telemetry.ML_Left_Velocity & 0xFF);
@@ -187,7 +246,6 @@ size_t ML_ProcessRx(ML_ProcessRX *rx, uint8_t byte) {
 		    rx->overflow = false;
             return 0;
         }
-
         // Second delimiter: decode packet
         size_t len = 0;
 
@@ -197,10 +255,7 @@ size_t ML_ProcessRx(ML_ProcessRX *rx, uint8_t byte) {
 			rx->overflow = false;
 			return len;
         }
-
-
     }
-
     // Ignore bytes before first delimiter
     if (!rx->receiving || rx->overflow)
         return 0;
@@ -212,4 +267,3 @@ size_t ML_ProcessRx(ML_ProcessRX *rx, uint8_t byte) {
 
     return 0;
 }
-
