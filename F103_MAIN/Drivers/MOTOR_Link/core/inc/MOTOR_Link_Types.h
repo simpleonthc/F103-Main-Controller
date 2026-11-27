@@ -35,6 +35,7 @@ typedef struct {
     ML_ConnectionState state;
     uint32_t last_rx_tick;
     uint32_t last_init_tick;
+    bool ready_pending;
 } ML_Connection;
 
 typedef enum {
@@ -74,6 +75,8 @@ typedef struct {
 	uint8_t VBAT;
 	uint8_t FAULT;
 	uint8_t STATUS;
+
+	int32_t DISTANCE;
 }ML_Telemetry;
 
 typedef struct {

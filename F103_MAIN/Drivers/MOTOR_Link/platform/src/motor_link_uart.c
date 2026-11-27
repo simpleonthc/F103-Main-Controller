@@ -74,10 +74,7 @@ void HAL_UARTEx_RxEventCallback(UART_HandleTypeDef *huart,
     	memcpy(data, ML_MainUART.rx_dma_buffer, Size);
     	ML_UARTStartReceive();
         for (uint16_t i = 0; i < Size; i++) {
-            size_t len = ML_ProcessRx(
-                &rxInstance,
-                data[i]
-            );
+            size_t len = ML_ProcessRx(&rxInstance, data[i]);
 
             if (len > 0) {
 				ML_MainHandlePacket(

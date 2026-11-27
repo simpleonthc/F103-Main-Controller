@@ -91,12 +91,14 @@ void Error_Handler(void);
 #define SHUT1_GPIO_Port GPIOB
 #define INT2_Pin GPIO_PIN_15
 #define INT2_GPIO_Port GPIOB
+#define INT2_EXTI_IRQn EXTI15_10_IRQn
 #define INT1_Pin GPIO_PIN_6
 #define INT1_GPIO_Port GPIOC
 #define BTN1_Pin GPIO_PIN_11
 #define BTN1_GPIO_Port GPIOA
 #define BTN2_Pin GPIO_PIN_12
 #define BTN2_GPIO_Port GPIOA
+#define BTN2_EXTI_IRQn EXTI15_10_IRQn
 
 /* USER CODE BEGIN Private defines */
 
