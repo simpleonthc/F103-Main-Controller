@@ -481,6 +481,7 @@ int main(void)
 			  ToF_left.detectConfidence = 0;
 			  ToF_left.objectDetected = false;
 			  objectDetectDistance = ML_MasterInstance.telemetry.DISTANCE;
+			  VL53L1X_StartRanging(ToF_left.op_addr);
 			  LF_state = MAIN_OBJECT_SCAN;
 		  }
 
@@ -492,7 +493,7 @@ int main(void)
 
 	  case MAIN_OBJECT_SCAN:
 		  current_distance = ML_MasterInstance.telemetry.DISTANCE;
-		  VL53L1X_StartRanging(ToF_left.op_addr);
+
 //		  ML_MasterInstance.command.ML_Left_Velocity = 0;
 //		  ML_MasterInstance.command.ML_Right_Velocity = 0;
 //		  ML_MainSetMotion(&ML_MasterInstance);
@@ -518,15 +519,16 @@ int main(void)
 				  turnStartDistance = ML_MasterInstance.telemetry.DISTANCE;
 				  LF_state = MAIN_TURN;
 			  }
+			  VL53L1X_GetSignalRate(ToF_left.op_addr, &tofsignal);
+			  VL53L1X_GetAmbientRate(ToF_left.op_addr, &ambient);
+	  //		  VL53L1X_GetSpadNb(ToF_left.op_addr, &spad_count);
+			  printf("d %hu c %hu s %hu\n\r", ToF_left.distance,
+					  ToF_left.detectConfidence, ToF_left.rangeStatus);
 			  VL53L1X_ClearInterrupt(ToF_left.op_addr);
 
 		  }
 
-		  VL53L1X_GetSignalRate(ToF_left.op_addr, &tofsignal);
-		  VL53L1X_GetAmbientRate(ToF_left.op_addr, &ambient);
-//		  VL53L1X_GetSpadNb(ToF_left.op_addr, &spad_count);
-		  printf("d %hu c %hu s %hu\n\r", ToF_left.distance,
-				  ToF_left.detectConfidence, ToF_left.rangeStatus);
+
 		  if (motion_update) {
 			  ML_MainSetMotion(&ML_MasterInstance);
 			  motion_update = 0;
@@ -1266,9 +1268,9 @@ void tofSensorRoutine(uint16_t dev, uint8_t newDev, GPIO_TypeDef* shutPort, uint
 	/* Modify default configurations */
 	VL53L1X_status = VL53L1X_SetDistanceMode(newDev, 1);
 	dbg_printf("Set Distance Mode status: 0x%x\n", VL53L1X_status);
-	VL53L1X_status = VL53L1X_SetTimingBudgetInMs(newDev, 100);
+	VL53L1X_status = VL53L1X_SetTimingBudgetInMs(newDev, 33);
 	dbg_printf("Set timing budget status: 0x%x\n", VL53L1X_status);
-	VL53L1X_status = VL53L1X_SetInterMeasurementInMs(newDev, 100);
+	VL53L1X_status = VL53L1X_SetInterMeasurementInMs(newDev, 33);
 	dbg_printf("Set InterMeasurement status: 0x%x\n", VL53L1X_status);
 
 	VL53L1X_status = VL53L1X_SetROI(newDev, 4, 8);
