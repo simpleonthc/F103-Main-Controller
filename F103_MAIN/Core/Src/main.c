@@ -5,31 +5,26 @@
   * @brief          : Main program body
   * @programmer     : lmaoPkk
   ******************************************************************************
-  * @attention
-  *
-  * Copyright (c) 2026 STMicroelectronics.
-  * All rights reserved.
-  *
-  * This software is licensed under terms that can be found in the LICENSE file
-  * in the root directory of this software component.
-  * If no LICENSE file comes with this software, it is provided AS-IS.
-  *
   ******************************************************************************
   */
 /* USER CODE END Header */
 /* Includes ------------------------------------------------------------------*/
 #include "main.h"
-
+#include "adc.h"
+#include "dma.h"
+#include "i2c.h"
+#include "tim.h"
+#include "usart.h"
+#include "gpio.h"
 /* Private includes ----------------------------------------------------------*/
 /* USER CODE BEGIN Includes */
 #include <stdbool.h>
 #include "Debug.h"
 #include "VL53L1X_api.h"
 #include "MOTOR_Link.h"
+#include "LINE_FOLLOWER.h"
 #include "buzzer.h"
 #include "buzzer_examples.h"
-
-
 /* USER CODE END Includes */
 
 /* Private typedef -----------------------------------------------------------*/
@@ -48,9 +43,9 @@ typedef enum{
 typedef struct {
 	uint16_t init_addr;      // Initial I2C bus address for the sensor
 	uint16_t op_addr;        // Address after running intialization sequence
-	GPIO_TypeDef* shutPort;
+	GPIO_TypeDef *shutPort;
 	uint16_t shutPin;
-	GPIO_TypeDef* intPort;
+	GPIO_TypeDef *intPort;
 	uint16_t intPin;
 	VL53L1X_ERROR status;
 
@@ -61,26 +56,6 @@ typedef struct {
 	bool objectDetected;
 }ToF_sensor;
 
-#define sensor_count 6
-#define average_scans 8
-struct CalibrationData {
-    uint16_t maximum[sensor_count];
-    uint16_t minimum[sensor_count];
-};
-
-typedef struct {
-	GPIO_TypeDef* IRPort;
-	uint16_t IRPin;
-	uint16_t raw_value[sensor_count * average_scans * 2];
-	uint16_t average_value[sensor_count];
-	float normalized_value[sensor_count];
-	int16_t weights [sensor_count];
-
-	uint16_t maxValue[sensor_count];
-	uint16_t minValue[sensor_count];
-	volatile bool calibrated;
-}IR_array;
-
 typedef struct {
 	float Kp;
 	float Ki;
@@ -90,22 +65,25 @@ typedef struct {
 	volatile float P;
 	volatile float I;
 	volatile float D;
+	float prev_D;
+	volatile float alpha;
+	float filtered_D;
 	float delta_rpm;
-
 }linePID_t;
 /* USER CODE END PTD */
 
 /* Private define ------------------------------------------------------------*/
 /* USER CODE BEGIN PD */
-#define rx_buff_size 10
-#define line_sensor_dt 20
-//#define BASE_RPM        500.0f
+#define rx_buff_size    10
+#define line_sensor_dt  20
 #define MAX_RPM         620.0f
 #define MIN_RPM         0.0f
-#define DT              0.020f   // MUST match TIM2 interrupt period in seconds (e.g., 10ms = 0.010f)
+#define PID_DT          0.020f   // MUST match TIM2 interrupt period in seconds (e.g., 10ms = 0.010f)
 #define MAX_CORRECTION  180.0f
 #define MAX_INTEGRAL    100.0f
-#define TRIM_RATIO      1.18f
+#define TRIM_RATIO      2.0f
+
+
 /* USER CODE END PD */
 
 /* Private macro -------------------------------------------------------------*/
@@ -119,32 +97,23 @@ typedef struct {
 /* USER CODE END PM */
 
 /* Private variables ---------------------------------------------------------*/
-ADC_HandleTypeDef hadc1;
-ADC_HandleTypeDef hadc2;
-DMA_HandleTypeDef hdma_adc1;
-
-I2C_HandleTypeDef hi2c2;
-
-TIM_HandleTypeDef htim1;
-TIM_HandleTypeDef htim2;
-
-UART_HandleTypeDef huart1;
-UART_HandleTypeDef huart3;
-DMA_HandleTypeDef hdma_usart3_rx;
-DMA_HandleTypeDef hdma_usart3_tx;
 
 /* USER CODE BEGIN PV */
 volatile main_state LF_state;
 uint16_t BASE_RPM = 0;
+uint16_t LF_RPM, LF_ACCEL = 0;
 int32_t lineTrackStartDistance;
 int32_t objectDetectDistance;
 int32_t turnStartDistance;
 int32_t branchStartDistance;
-const int16_t weight_straight[sensor_count] = {-300, -180, -60, 60, 180, 300};
 
+volatile float STRAIGHT_KP = 10.0;
+float CURVE_KP    = 12.0;
+
+const int16_t weight_straight[sensor_count] = {-300, -180, -60, 60, 180, 300};
 volatile bool stop_requested = false;
 // TICK COUNTER
-uint32_t calibration_timing;
+//uint32_t calibration_timing;
 
 // BUZZER
 Buzzer_HandleTypeDef hbuzzer;
@@ -169,40 +138,35 @@ uint16_t tofsignal;
 uint16_t ambient;
 uint16_t spad_count;
 
-
 // LINE SENSOR
 IR_array line_sensor = {
-		.IRPort       = IR_GPIO_Port,
-		.IRPin        = IR_Pin,
-		.raw_value = {0},
+		.hadc          = &hadc1,
+		.IRPort        = IR_GPIO_Port,
+		.IRPin         = IR_Pin,
+		.raw_value     = {0},
 		.average_value = {0},
-		.weights      = {0},
-		.calibrated   = false
+		.weights       = {0},
+		.calibrated    = false
 };
-struct CalibrationData calibrationData;
-double test_linePos;
+
+float linePosition;
 
 // BATTERY MONITORING
-float VBAT_divider = 102.67f / 4095.0f;// Conversion ratio, w/10x real voltage
+const float VBAT_divider = 102.67f / 4095.0f;// Conversion ratio, w/10x real voltage
 uint8_t VBAT = 0;
-
 
 ML_Limit DRV_Limit = {
 		.ML_Left_Velocity_Max  = 640,
 		.ML_Left_Velocity_Min  = 640,
-
 		.ML_Right_Velocity_Max = 640,
 		.ML_Right_Velocity_Min = 640,
-
 		.ML_Left_Acceleration  = 1200,
 		.ML_Right_Acceleration = 1200,
 };
 
 // COMMUNICATION
 ML_Main ML_MasterInstance = {0};
-ML_UARTInterface ML_MainUART = {
-		.huart = &huart3,
-		.tx_flag = 1};
+ML_UARTInterface ML_MainUART = {.huart = &huart3, .tx_flag = 1};
 ML_ProcessRX rxInstance = {0};
 
 volatile uint8_t motion_update = 0;
@@ -215,11 +179,13 @@ volatile HAL_StatusTypeDef rx_status;
 volatile uint32_t rx_count = 0;
 
 // LINE FOLLOWING CONTROLLER
-linePID_t linePID = { .Kp = 9.0f,
-					.Ki = 0.0f,
-					.Kd = 0.3f,
-					.integral = 0.0f,
-					.prev_error = 0.0f };
+linePID_t linePID = { .Kp       = 11.0f,
+					.Ki         = 0.0f,
+					.Kd         = 0.3f,
+					.integral   = 0.0f,
+					.prev_error = 0.0f,
+					.prev_D     = 0.0f,
+					.alpha      = 0.9f };
 int16_t target_rpm_L;
 int16_t target_rpm_R;
 
@@ -227,92 +193,28 @@ int16_t target_rpm_R;
 
 /* Private function prototypes -----------------------------------------------*/
 void SystemClock_Config(void);
-static void MX_GPIO_Init(void);
-static void MX_DMA_Init(void);
-static void MX_ADC1_Init(void);
-static void MX_ADC2_Init(void);
-static void MX_I2C2_Init(void);
-static void MX_USART1_UART_Init(void);
-static void MX_USART3_UART_Init(void);
-static void MX_TIM1_Init(void);
-static void MX_TIM2_Init(void);
 /* USER CODE BEGIN PFP */
 void debug_HB(uint16_t period);
 void tofSensorRoutine(uint16_t dev, uint8_t newDev, GPIO_TypeDef* shutPort, uint16_t shutPin);
 uint8_t getVBAT();
-float getLinePosition(IR_array *self);
 void startupSound();
-void line_sensor_Init(IR_array *self);
-void line_sensor_Start();
-void line_sensor_Stop();
-void line_sensor_average(IR_array *self);
-void line_sensor_normalize(IR_array *self);
-void line_sensor_calibrate(IR_array *self);
-bool line_sensor_eol(IR_array *self) {
-	for (uint8_t i = 0; i < sensor_count; i++) {
-		if (self->normalized_value[i] > 400) {
-			return false;
-		}
-	}
-
-	return true;
-}
 static inline float clamp_f(float val, float min, float max);
 void LineError_To_TargetRPM(float line_error, int16_t *target_rpm_L, int16_t *target_rpm_R);
-void mainCalibrateSequence() {
-	calibration_timing = HAL_GetTick();
-	line_sensor_Start();
-	  while ((HAL_GetTick() - calibration_timing) < 2100) {
-		  line_sensor_calibrate(&line_sensor);
-		  if ((HAL_GetTick() - calibration_timing) < 300){
-			  ML_MasterInstance.command.ML_Left_Velocity = 150;
-			  ML_MasterInstance.command.ML_Right_Velocity = -150;
-			  ML_MasterInstance.command.ML_Left_Acceleration = 10000;
-			  ML_MasterInstance.command.ML_Right_Acceleration = 10000;
-			  ML_MainSetMotion(&ML_MasterInstance);
-		  }
-		  else if ((HAL_GetTick() - calibration_timing) < 600){
-			  ML_MasterInstance.command.ML_Left_Velocity = 0;
-			  ML_MasterInstance.command.ML_Right_Velocity = 0;
+void mainCalibrateSequence();
+void object_detection(ToF_sensor *self);
+void velocityRamp(uint16_t *current_setpoint,
+		uint16_t target, uint16_t rate, float dt_ms) {
 
-			  ML_MainSetMotion(&ML_MasterInstance);
-		  }
-		  else if ((HAL_GetTick() - calibration_timing) < 1200){
-			  ML_MasterInstance.command.ML_Left_Velocity = -150;
-			  ML_MasterInstance.command.ML_Right_Velocity = 150;
-			  ML_MainSetMotion(&ML_MasterInstance);
-		  }
-		  else if ((HAL_GetTick() - calibration_timing) < 1800){
-			  ML_MasterInstance.command.ML_Left_Velocity = 0;
-			  ML_MasterInstance.command.ML_Right_Velocity = 0;
-			  ML_MainSetMotion(&ML_MasterInstance);
-			  }
-		  else {
-			  ML_MasterInstance.command.ML_Left_Velocity = 150;
-			  ML_MasterInstance.command.ML_Right_Velocity = -150;
-			  ML_MainSetMotion(&ML_MasterInstance);
-		  }
-	  }
-	  ML_MasterInstance.command.ML_Left_Velocity = 0;
-	  ML_MasterInstance.command.ML_Right_Velocity = 0;
-	  while (ML_MainSetMotion(&ML_MasterInstance) != ML_OK){}
-
-}
-
-void object_detection(ToF_sensor *self) {
-    if ((self->rangeStatus == 0 || self->rangeStatus == 1 )&& self->distance>= 700 && self->distance <= 900)
-    {
-        if (self->detectConfidence < 5)
-            self->detectConfidence++;
-    }
-//    else
-//    {
-//        if (self->detectConfidence > 0)
-//            self->detectConfidence--;
-//    }
-
-    if (self->detectConfidence >= 3)
-        self->objectDetected = true;
+	uint16_t step = (uint16_t)(rate * dt_ms / 1000.0f);
+	if ((*current_setpoint + step) < target) {
+		*current_setpoint += step;
+	}
+	else if ((*current_setpoint - step) > target){
+		*current_setpoint -= step;
+	}
+	else {
+		*current_setpoint = target;
+	}
 
 }
 /* USER CODE END PFP */
@@ -320,7 +222,6 @@ void object_detection(ToF_sensor *self) {
 /* Private user code ---------------------------------------------------------*/
 /* USER CODE BEGIN 0 */
 Buzzer_InitTypeDef buzzerConfig;
-
 /* USER CODE END 0 */
 
 /**
@@ -379,7 +280,7 @@ int main(void)
 
   // ADC START
   dbg_printf("IR SENSOR INITIALIZATION\n\r");
-  HAL_ADCEx_Calibration_Start(&hadc1);
+  HAL_ADCEx_Calibration_Start(line_sensor.hadc);
   line_sensor_Init(&line_sensor);
 
   // Initializing command variables
@@ -397,8 +298,8 @@ int main(void)
   ML_UARTStartReceive();
 
   // Set acceleration limit
-  ML_MasterInstance.command.ML_Left_Acceleration = 8000;
-  ML_MasterInstance.command.ML_Right_Acceleration = 8000;
+  ML_MasterInstance.command.ML_Left_Acceleration = 10000;
+  ML_MasterInstance.command.ML_Right_Acceleration = 10000;
   while (ML_MainSetMotion(&ML_MasterInstance) != ML_OK){
 	  HAL_Delay(10);
   }
@@ -423,10 +324,12 @@ int main(void)
 		  break;
 
 	  case MAIN_STOP:
+		  BASE_RPM = 0;
+		  LF_RPM = 0;
 		  ML_MasterInstance.command.ML_Left_Velocity = 0;
 		  ML_MasterInstance.command.ML_Right_Velocity = 0;
 		  while (ML_MainSetMotion(&ML_MasterInstance) != ML_OK){}
-		  line_sensor_Stop();
+		  line_sensor_Stop(&line_sensor);
 		  line_sensor_Init(&line_sensor);
 		  for (uint8_t i = 0; i < sensor_count; i++) {
 			  line_sensor.weights[i] = weight_straight[i];
@@ -467,16 +370,22 @@ int main(void)
 		  break;
 
 	  case MAIN_RUN:
+		  linePID.Kp = STRAIGHT_KP;
 		  current_distance = ML_MasterInstance.telemetry.DISTANCE;
-		  if ((current_distance - lineTrackStartDistance) <= 2400) {
-			  BASE_RPM = 450;
+		  if ((current_distance - lineTrackStartDistance) <= 1900) {
+			  LF_ACCEL = 1000;
+			  LF_RPM = 500;
 		  }
-		  else if ((current_distance - lineTrackStartDistance) <= 4000) {
-			  BASE_RPM = 400;
-
+		  else if ((current_distance - lineTrackStartDistance) <= 3900) {
+			  LF_ACCEL = 1500;
+			  LF_RPM = 390;
+			  linePID.Kp = CURVE_KP;
 		  }
 		  else {
-			  BASE_RPM = 250;
+			  linePID.Kp = STRAIGHT_KP;
+			  LF_ACCEL = 3000;
+			  LF_RPM = 250;
+//			  BASE_RPM = 250;
 			  ToF_left.rangeStatus = 0;
 			  ToF_left.detectConfidence = 0;
 			  ToF_left.objectDetected = false;
@@ -494,15 +403,12 @@ int main(void)
 	  case MAIN_OBJECT_SCAN:
 		  current_distance = ML_MasterInstance.telemetry.DISTANCE;
 
-//		  ML_MasterInstance.command.ML_Left_Velocity = 0;
-//		  ML_MasterInstance.command.ML_Right_Velocity = 0;
-//		  ML_MainSetMotion(&ML_MasterInstance);
 		  VL53L1X_CheckForDataReady(ToF_left.op_addr, &ToF_left.rangeDataReady);
 		  if (ToF_left.rangeDataReady) {
 			  ToF_left.rangeDataReady = 0;
 			  VL53L1X_GetRangeStatus(ToF_left.op_addr, &ToF_left.rangeStatus);
 			  VL53L1X_GetDistance(ToF_left.op_addr, &ToF_left.distance);
-//		  		  printf("R%dS%d\n", left_distance, rangeStatus);
+
 			  object_detection(&ToF_left);
 			  if (ToF_left.objectDetected == true) {
 				  for (uint8_t i = 0; i < sensor_count / 2; i++) {
@@ -521,13 +427,12 @@ int main(void)
 			  }
 			  VL53L1X_GetSignalRate(ToF_left.op_addr, &tofsignal);
 			  VL53L1X_GetAmbientRate(ToF_left.op_addr, &ambient);
-	  //		  VL53L1X_GetSpadNb(ToF_left.op_addr, &spad_count);
-			  printf("d %hu c %hu s %hu\n\r", ToF_left.distance,
-					  ToF_left.detectConfidence, ToF_left.rangeStatus);
+//	  		  VL53L1X_GetSpadNb(ToF_left.op_addr, &spad_count);
+//			  printf("d %hu c %hu s %hu\n\r", ToF_left.distance,
+//					  ToF_left.detectConfidence, ToF_left.rangeStatus);
 			  VL53L1X_ClearInterrupt(ToF_left.op_addr);
 
 		  }
-
 
 		  if (motion_update) {
 			  ML_MainSetMotion(&ML_MasterInstance);
@@ -553,14 +458,14 @@ int main(void)
 
 	  case MAIN_BRANCH_RUN:
 		  current_distance = ML_MasterInstance.telemetry.DISTANCE;
-		  if ( (current_distance - branchStartDistance) <= 400) {
-			  BASE_RPM = 300;
+		  if ( (current_distance - branchStartDistance) <= 700) {
+			  LF_ACCEL = 800;
+			  LF_RPM = 350;
 		  }
-		  else if ((current_distance - branchStartDistance) <= 700) {
-			  BASE_RPM = 400;
-		  }
+
 		  else {
-			  BASE_RPM = 450;
+			  LF_ACCEL = 2000;
+			  LF_RPM = 450;
 		  }
 
 		  if( ((current_distance - lineTrackStartDistance) >= 6000) &&
@@ -635,448 +540,6 @@ void SystemClock_Config(void)
   }
 }
 
-/**
-  * @brief ADC1 Initialization Function
-  * @param None
-  * @retval None
-  */
-static void MX_ADC1_Init(void)
-{
-
-  /* USER CODE BEGIN ADC1_Init 0 */
-
-  /* USER CODE END ADC1_Init 0 */
-
-  ADC_ChannelConfTypeDef sConfig = {0};
-
-  /* USER CODE BEGIN ADC1_Init 1 */
-
-  /* USER CODE END ADC1_Init 1 */
-
-  /** Common config
-  */
-  hadc1.Instance = ADC1;
-  hadc1.Init.ScanConvMode = ADC_SCAN_ENABLE;
-  hadc1.Init.ContinuousConvMode = ENABLE;
-  hadc1.Init.DiscontinuousConvMode = DISABLE;
-  hadc1.Init.ExternalTrigConv = ADC_SOFTWARE_START;
-  hadc1.Init.DataAlign = ADC_DATAALIGN_RIGHT;
-  hadc1.Init.NbrOfConversion = 6;
-  if (HAL_ADC_Init(&hadc1) != HAL_OK)
-  {
-    Error_Handler();
-  }
-
-  /** Configure Regular Channel
-  */
-  sConfig.Channel = ADC_CHANNEL_1;
-  sConfig.Rank = ADC_REGULAR_RANK_1;
-  sConfig.SamplingTime = ADC_SAMPLETIME_239CYCLES_5;
-  if (HAL_ADC_ConfigChannel(&hadc1, &sConfig) != HAL_OK)
-  {
-    Error_Handler();
-  }
-
-  /** Configure Regular Channel
-  */
-  sConfig.Channel = ADC_CHANNEL_2;
-  sConfig.Rank = ADC_REGULAR_RANK_2;
-  if (HAL_ADC_ConfigChannel(&hadc1, &sConfig) != HAL_OK)
-  {
-    Error_Handler();
-  }
-
-  /** Configure Regular Channel
-  */
-  sConfig.Channel = ADC_CHANNEL_3;
-  sConfig.Rank = ADC_REGULAR_RANK_3;
-  if (HAL_ADC_ConfigChannel(&hadc1, &sConfig) != HAL_OK)
-  {
-    Error_Handler();
-  }
-
-  /** Configure Regular Channel
-  */
-  sConfig.Channel = ADC_CHANNEL_5;
-  sConfig.Rank = ADC_REGULAR_RANK_4;
-  if (HAL_ADC_ConfigChannel(&hadc1, &sConfig) != HAL_OK)
-  {
-    Error_Handler();
-  }
-
-  /** Configure Regular Channel
-  */
-  sConfig.Channel = ADC_CHANNEL_6;
-  sConfig.Rank = ADC_REGULAR_RANK_5;
-  if (HAL_ADC_ConfigChannel(&hadc1, &sConfig) != HAL_OK)
-  {
-    Error_Handler();
-  }
-
-  /** Configure Regular Channel
-  */
-  sConfig.Channel = ADC_CHANNEL_7;
-  sConfig.Rank = ADC_REGULAR_RANK_6;
-  if (HAL_ADC_ConfigChannel(&hadc1, &sConfig) != HAL_OK)
-  {
-    Error_Handler();
-  }
-  /* USER CODE BEGIN ADC1_Init 2 */
-
-  /* USER CODE END ADC1_Init 2 */
-
-}
-
-/**
-  * @brief ADC2 Initialization Function
-  * @param None
-  * @retval None
-  */
-static void MX_ADC2_Init(void)
-{
-
-  /* USER CODE BEGIN ADC2_Init 0 */
-
-  /* USER CODE END ADC2_Init 0 */
-
-  ADC_ChannelConfTypeDef sConfig = {0};
-
-  /* USER CODE BEGIN ADC2_Init 1 */
-
-  /* USER CODE END ADC2_Init 1 */
-
-  /** Common config
-  */
-  hadc2.Instance = ADC2;
-  hadc2.Init.ScanConvMode = ADC_SCAN_DISABLE;
-  hadc2.Init.ContinuousConvMode = DISABLE;
-  hadc2.Init.DiscontinuousConvMode = DISABLE;
-  hadc2.Init.ExternalTrigConv = ADC_SOFTWARE_START;
-  hadc2.Init.DataAlign = ADC_DATAALIGN_RIGHT;
-  hadc2.Init.NbrOfConversion = 1;
-  if (HAL_ADC_Init(&hadc2) != HAL_OK)
-  {
-    Error_Handler();
-  }
-
-  /** Configure Regular Channel
-  */
-  sConfig.Channel = ADC_CHANNEL_0;
-  sConfig.Rank = ADC_REGULAR_RANK_1;
-  sConfig.SamplingTime = ADC_SAMPLETIME_239CYCLES_5;
-  if (HAL_ADC_ConfigChannel(&hadc2, &sConfig) != HAL_OK)
-  {
-    Error_Handler();
-  }
-  /* USER CODE BEGIN ADC2_Init 2 */
-
-  /* USER CODE END ADC2_Init 2 */
-
-}
-
-/**
-  * @brief I2C2 Initialization Function
-  * @param None
-  * @retval None
-  */
-static void MX_I2C2_Init(void)
-{
-
-  /* USER CODE BEGIN I2C2_Init 0 */
-
-  /* USER CODE END I2C2_Init 0 */
-
-  /* USER CODE BEGIN I2C2_Init 1 */
-
-  /* USER CODE END I2C2_Init 1 */
-  hi2c2.Instance = I2C2;
-  hi2c2.Init.ClockSpeed = 100000;
-  hi2c2.Init.DutyCycle = I2C_DUTYCYCLE_2;
-  hi2c2.Init.OwnAddress1 = 0;
-  hi2c2.Init.AddressingMode = I2C_ADDRESSINGMODE_7BIT;
-  hi2c2.Init.DualAddressMode = I2C_DUALADDRESS_DISABLE;
-  hi2c2.Init.OwnAddress2 = 0;
-  hi2c2.Init.GeneralCallMode = I2C_GENERALCALL_DISABLE;
-  hi2c2.Init.NoStretchMode = I2C_NOSTRETCH_DISABLE;
-  if (HAL_I2C_Init(&hi2c2) != HAL_OK)
-  {
-    Error_Handler();
-  }
-  /* USER CODE BEGIN I2C2_Init 2 */
-
-  /* USER CODE END I2C2_Init 2 */
-
-}
-
-/**
-  * @brief TIM1 Initialization Function
-  * @param None
-  * @retval None
-  */
-static void MX_TIM1_Init(void)
-{
-
-  /* USER CODE BEGIN TIM1_Init 0 */
-
-  /* USER CODE END TIM1_Init 0 */
-
-  TIM_MasterConfigTypeDef sMasterConfig = {0};
-  TIM_OC_InitTypeDef sConfigOC = {0};
-  TIM_BreakDeadTimeConfigTypeDef sBreakDeadTimeConfig = {0};
-
-  /* USER CODE BEGIN TIM1_Init 1 */
-
-  /* USER CODE END TIM1_Init 1 */
-  htim1.Instance = TIM1;
-  htim1.Init.Prescaler = 8-1;
-  htim1.Init.CounterMode = TIM_COUNTERMODE_UP;
-  htim1.Init.Period = 65535;
-  htim1.Init.ClockDivision = TIM_CLOCKDIVISION_DIV1;
-  htim1.Init.RepetitionCounter = 0;
-  htim1.Init.AutoReloadPreload = TIM_AUTORELOAD_PRELOAD_DISABLE;
-  if (HAL_TIM_PWM_Init(&htim1) != HAL_OK)
-  {
-    Error_Handler();
-  }
-  sMasterConfig.MasterOutputTrigger = TIM_TRGO_RESET;
-  sMasterConfig.MasterSlaveMode = TIM_MASTERSLAVEMODE_DISABLE;
-  if (HAL_TIMEx_MasterConfigSynchronization(&htim1, &sMasterConfig) != HAL_OK)
-  {
-    Error_Handler();
-  }
-  sConfigOC.OCMode = TIM_OCMODE_PWM1;
-  sConfigOC.Pulse = 50-1;
-  sConfigOC.OCPolarity = TIM_OCPOLARITY_HIGH;
-  sConfigOC.OCNPolarity = TIM_OCNPOLARITY_HIGH;
-  sConfigOC.OCFastMode = TIM_OCFAST_DISABLE;
-  sConfigOC.OCIdleState = TIM_OCIDLESTATE_RESET;
-  sConfigOC.OCNIdleState = TIM_OCNIDLESTATE_RESET;
-  if (HAL_TIM_PWM_ConfigChannel(&htim1, &sConfigOC, TIM_CHANNEL_2) != HAL_OK)
-  {
-    Error_Handler();
-  }
-  sBreakDeadTimeConfig.OffStateRunMode = TIM_OSSR_DISABLE;
-  sBreakDeadTimeConfig.OffStateIDLEMode = TIM_OSSI_DISABLE;
-  sBreakDeadTimeConfig.LockLevel = TIM_LOCKLEVEL_OFF;
-  sBreakDeadTimeConfig.DeadTime = 0;
-  sBreakDeadTimeConfig.BreakState = TIM_BREAK_DISABLE;
-  sBreakDeadTimeConfig.BreakPolarity = TIM_BREAKPOLARITY_HIGH;
-  sBreakDeadTimeConfig.AutomaticOutput = TIM_AUTOMATICOUTPUT_DISABLE;
-  if (HAL_TIMEx_ConfigBreakDeadTime(&htim1, &sBreakDeadTimeConfig) != HAL_OK)
-  {
-    Error_Handler();
-  }
-  /* USER CODE BEGIN TIM1_Init 2 */
-
-  /* USER CODE END TIM1_Init 2 */
-  HAL_TIM_MspPostInit(&htim1);
-
-}
-
-/**
-  * @brief TIM2 Initialization Function
-  * @param None
-  * @retval None
-  */
-static void MX_TIM2_Init(void)
-{
-
-  /* USER CODE BEGIN TIM2_Init 0 */
-
-  /* USER CODE END TIM2_Init 0 */
-
-  TIM_ClockConfigTypeDef sClockSourceConfig = {0};
-  TIM_MasterConfigTypeDef sMasterConfig = {0};
-
-  /* USER CODE BEGIN TIM2_Init 1 */
-
-  /* USER CODE END TIM2_Init 1 */
-  htim2.Instance = TIM2;
-  htim2.Init.Prescaler = 72-1;
-  htim2.Init.CounterMode = TIM_COUNTERMODE_UP;
-  htim2.Init.Period = 99;
-  htim2.Init.ClockDivision = TIM_CLOCKDIVISION_DIV1;
-  htim2.Init.AutoReloadPreload = TIM_AUTORELOAD_PRELOAD_ENABLE;
-  if (HAL_TIM_Base_Init(&htim2) != HAL_OK)
-  {
-    Error_Handler();
-  }
-  sClockSourceConfig.ClockSource = TIM_CLOCKSOURCE_INTERNAL;
-  if (HAL_TIM_ConfigClockSource(&htim2, &sClockSourceConfig) != HAL_OK)
-  {
-    Error_Handler();
-  }
-  sMasterConfig.MasterOutputTrigger = TIM_TRGO_RESET;
-  sMasterConfig.MasterSlaveMode = TIM_MASTERSLAVEMODE_DISABLE;
-  if (HAL_TIMEx_MasterConfigSynchronization(&htim2, &sMasterConfig) != HAL_OK)
-  {
-    Error_Handler();
-  }
-  /* USER CODE BEGIN TIM2_Init 2 */
-
-  /* USER CODE END TIM2_Init 2 */
-
-}
-
-/**
-  * @brief USART1 Initialization Function
-  * @param None
-  * @retval None
-  */
-static void MX_USART1_UART_Init(void)
-{
-
-  /* USER CODE BEGIN USART1_Init 0 */
-
-  /* USER CODE END USART1_Init 0 */
-
-  /* USER CODE BEGIN USART1_Init 1 */
-
-  /* USER CODE END USART1_Init 1 */
-  huart1.Instance = USART1;
-  huart1.Init.BaudRate = 115200;
-  huart1.Init.WordLength = UART_WORDLENGTH_8B;
-  huart1.Init.StopBits = UART_STOPBITS_1;
-  huart1.Init.Parity = UART_PARITY_NONE;
-  huart1.Init.Mode = UART_MODE_TX_RX;
-  huart1.Init.HwFlowCtl = UART_HWCONTROL_NONE;
-  huart1.Init.OverSampling = UART_OVERSAMPLING_16;
-  if (HAL_UART_Init(&huart1) != HAL_OK)
-  {
-    Error_Handler();
-  }
-  /* USER CODE BEGIN USART1_Init 2 */
-
-  /* USER CODE END USART1_Init 2 */
-
-}
-
-/**
-  * @brief USART3 Initialization Function
-  * @param None
-  * @retval None
-  */
-static void MX_USART3_UART_Init(void)
-{
-
-  /* USER CODE BEGIN USART3_Init 0 */
-
-  /* USER CODE END USART3_Init 0 */
-
-  /* USER CODE BEGIN USART3_Init 1 */
-
-  /* USER CODE END USART3_Init 1 */
-  huart3.Instance = USART3;
-  huart3.Init.BaudRate = 115200;
-  huart3.Init.WordLength = UART_WORDLENGTH_8B;
-  huart3.Init.StopBits = UART_STOPBITS_1;
-  huart3.Init.Parity = UART_PARITY_NONE;
-  huart3.Init.Mode = UART_MODE_TX_RX;
-  huart3.Init.HwFlowCtl = UART_HWCONTROL_NONE;
-  huart3.Init.OverSampling = UART_OVERSAMPLING_16;
-  if (HAL_UART_Init(&huart3) != HAL_OK)
-  {
-    Error_Handler();
-  }
-  /* USER CODE BEGIN USART3_Init 2 */
-
-  /* USER CODE END USART3_Init 2 */
-
-}
-
-/**
-  * Enable DMA controller clock
-  */
-static void MX_DMA_Init(void)
-{
-
-  /* DMA controller clock enable */
-  __HAL_RCC_DMA1_CLK_ENABLE();
-
-  /* DMA interrupt init */
-  /* DMA1_Channel1_IRQn interrupt configuration */
-  HAL_NVIC_SetPriority(DMA1_Channel1_IRQn, 0, 0);
-  HAL_NVIC_EnableIRQ(DMA1_Channel1_IRQn);
-  /* DMA1_Channel2_IRQn interrupt configuration */
-  HAL_NVIC_SetPriority(DMA1_Channel2_IRQn, 0, 0);
-  HAL_NVIC_EnableIRQ(DMA1_Channel2_IRQn);
-  /* DMA1_Channel3_IRQn interrupt configuration */
-  HAL_NVIC_SetPriority(DMA1_Channel3_IRQn, 0, 0);
-  HAL_NVIC_EnableIRQ(DMA1_Channel3_IRQn);
-
-}
-
-/**
-  * @brief GPIO Initialization Function
-  * @param None
-  * @retval None
-  */
-static void MX_GPIO_Init(void)
-{
-  GPIO_InitTypeDef GPIO_InitStruct = {0};
-  /* USER CODE BEGIN MX_GPIO_Init_1 */
-
-  /* USER CODE END MX_GPIO_Init_1 */
-
-  /* GPIO Ports Clock Enable */
-  __HAL_RCC_GPIOC_CLK_ENABLE();
-  __HAL_RCC_GPIOD_CLK_ENABLE();
-  __HAL_RCC_GPIOA_CLK_ENABLE();
-  __HAL_RCC_GPIOB_CLK_ENABLE();
-
-  /*Configure GPIO pin Output Level */
-  HAL_GPIO_WritePin(GPIOC, HB_Pin|ACT2_Pin|ACT1_Pin|SHUT2_Pin, GPIO_PIN_RESET);
-
-  /*Configure GPIO pin Output Level */
-  HAL_GPIO_WritePin(GPIOB, IR_Pin|SHUT2B13_Pin|SHUT1_Pin, GPIO_PIN_RESET);
-
-  /*Configure GPIO pins : HB_Pin ACT2_Pin ACT1_Pin SHUT2_Pin */
-  GPIO_InitStruct.Pin = HB_Pin|ACT2_Pin|ACT1_Pin|SHUT2_Pin;
-  GPIO_InitStruct.Mode = GPIO_MODE_OUTPUT_PP;
-  GPIO_InitStruct.Pull = GPIO_NOPULL;
-  GPIO_InitStruct.Speed = GPIO_SPEED_FREQ_LOW;
-  HAL_GPIO_Init(GPIOC, &GPIO_InitStruct);
-
-  /*Configure GPIO pins : IR_Pin SHUT2B13_Pin SHUT1_Pin */
-  GPIO_InitStruct.Pin = IR_Pin|SHUT2B13_Pin|SHUT1_Pin;
-  GPIO_InitStruct.Mode = GPIO_MODE_OUTPUT_PP;
-  GPIO_InitStruct.Pull = GPIO_NOPULL;
-  GPIO_InitStruct.Speed = GPIO_SPEED_FREQ_LOW;
-  HAL_GPIO_Init(GPIOB, &GPIO_InitStruct);
-
-  /*Configure GPIO pin : INT2_Pin */
-  GPIO_InitStruct.Pin = INT2_Pin;
-  GPIO_InitStruct.Mode = GPIO_MODE_IT_RISING;
-  GPIO_InitStruct.Pull = GPIO_NOPULL;
-  HAL_GPIO_Init(INT2_GPIO_Port, &GPIO_InitStruct);
-
-  /*Configure GPIO pin : INT1_Pin */
-  GPIO_InitStruct.Pin = INT1_Pin;
-  GPIO_InitStruct.Mode = GPIO_MODE_IT_RISING;
-  GPIO_InitStruct.Pull = GPIO_NOPULL;
-  HAL_GPIO_Init(INT1_GPIO_Port, &GPIO_InitStruct);
-
-  /*Configure GPIO pin : BTN1_Pin */
-  GPIO_InitStruct.Pin = BTN1_Pin;
-  GPIO_InitStruct.Mode = GPIO_MODE_INPUT;
-  GPIO_InitStruct.Pull = GPIO_NOPULL;
-  HAL_GPIO_Init(BTN1_GPIO_Port, &GPIO_InitStruct);
-
-  /*Configure GPIO pin : BTN2_Pin */
-  GPIO_InitStruct.Pin = BTN2_Pin;
-  GPIO_InitStruct.Mode = GPIO_MODE_IT_RISING;
-  GPIO_InitStruct.Pull = GPIO_NOPULL;
-  HAL_GPIO_Init(BTN2_GPIO_Port, &GPIO_InitStruct);
-
-  /* EXTI interrupt init*/
-  HAL_NVIC_SetPriority(EXTI15_10_IRQn, 0, 0);
-  HAL_NVIC_EnableIRQ(EXTI15_10_IRQn);
-
-  /* USER CODE BEGIN MX_GPIO_Init_2 */
-
-  /* USER CODE END MX_GPIO_Init_2 */
-}
-
 /* USER CODE BEGIN 4 */
 /*
  *  ========= DEBUGGING ==========
@@ -1106,82 +569,7 @@ void startupSound() {
 	}
 	Buzzer_Note(&hbuzzer, 0);
 }
-void line_sensor_Init(IR_array *self) {
-	for (int i = 0; i < sensor_count; i++) {
-		self->average_value[i] = 2048;
-	}
-	for (int i  = 0; i < sensor_count; i++) {
-		calibrationData.maximum[i] = 0;
-		calibrationData.minimum[i] = 4095;
-	}
-	self->calibrated = false;
-}
-void line_sensor_Start() {
-	HAL_GPIO_WritePin(line_sensor.IRPort, line_sensor.IRPin, GPIO_PIN_SET);
-	HAL_ADC_Start_DMA(&hadc1, (uint32_t*)line_sensor.raw_value, sensor_count * average_scans * 2);
-}
-void line_sensor_Stop() {
-	HAL_GPIO_WritePin(line_sensor.IRPort, line_sensor.IRPin, GPIO_PIN_RESET);
-	HAL_ADC_Stop_DMA(&hadc1);
-}
-void line_sensor_average(IR_array *self) {
-    for (int i = 0; i < sensor_count; i++) {
-        uint32_t sum = 0;
 
-        for (int j = 0; j < average_scans; j++) {
-            sum += self->raw_value[j * sensor_count + i];
-        }
-
-        self->average_value[i] = sum / average_scans;
-    }
-}
-
-void line_sensor_normalize(IR_array *self) {
-	for (uint8_t i = 0; i < sensor_count; i++) {
-		if (self->average_value[i] < calibrationData.minimum[i]) {
-			self->normalized_value[i] = 0;
-		}
-		else if (self->average_value[i] > calibrationData.maximum[i]) {
-			self->normalized_value[i] = 1000;
-		}
-		else {
-			self->normalized_value[i] = (self->average_value[i] - calibrationData.minimum[i])*1000/
-									(calibrationData.maximum[i]- calibrationData.minimum[i]);
-		}
-	}
-}
-
-void line_sensor_calibrate(IR_array *self) {
-	uint16_t max_sensor_values[sensor_count] = {0};
-	uint16_t min_sensor_values[sensor_count];
-	uint16_t present_value = 0;;
-
-	for (int i = 0; i < sensor_count; i++) {
-		min_sensor_values[i] = 4095;
-	}
-
-	for(int i = 0; i < sensor_count; i++) {
-		for (int j = 0; j < 10; j++) {
-			present_value = line_sensor.average_value[i];
-			if (present_value > max_sensor_values[i]) {
-				max_sensor_values[i] = present_value;
-			}
-			if (present_value < min_sensor_values[i]) {
-				min_sensor_values[i] = present_value;
-			}
-		}
-
-	}
-
-	for (int i = 0; i < sensor_count; i++) {
-		if (max_sensor_values[i] < calibrationData.minimum[i]) {
-			calibrationData.minimum[i] = max_sensor_values[i];
-		}
-		if (min_sensor_values[i] > calibrationData.maximum[i]) {
-			calibrationData.maximum[i] = min_sensor_values[i];
-		}
-	}
-}
 static inline float clamp_f(float val, float min, float max) {
     if (val > max) return max;
     if (val < min) return min;
@@ -1190,37 +578,23 @@ static inline float clamp_f(float val, float min, float max) {
 void LineError_To_TargetRPM(float line_error, int16_t *target_rpm_L, int16_t *target_rpm_R) {
 	      linePID.P = linePID.Kp * line_error;
 
-	      linePID.integral += line_error * DT;
+	      linePID.integral += line_error * PID_DT;
 
 	      linePID.integral = clamp_f(linePID.integral, -MAX_INTEGRAL, MAX_INTEGRAL);
 	      linePID.I = linePID.Ki * linePID.integral;
 
-	      linePID.D = linePID.Kd * ((line_error - linePID.prev_error) / DT);
+	      linePID.D = linePID.Kd * ((line_error - linePID.prev_error) / PID_DT);
 	      linePID.prev_error = line_error;
+
+	      linePID.filtered_D = linePID.D * (1-linePID.alpha) + linePID.prev_D * (linePID.alpha);
+	      linePID.prev_D = linePID.D;
 
 	      linePID.delta_rpm = clamp_f(linePID.P + linePID.I + linePID.D, -MAX_CORRECTION, MAX_CORRECTION);
 
 	      *target_rpm_L = (int16_t)clamp_f(BASE_RPM + linePID.delta_rpm, MIN_RPM, MAX_RPM);
 	      *target_rpm_R = (int16_t)clamp_f(BASE_RPM - linePID.delta_rpm, MIN_RPM, MAX_RPM);
 }
-float getLinePosition(IR_array *self) {
-	float sum_value = 0;
-	float sum_weighted = 0;
-	float linePosition = 0;
 
-	for (int i = 0; i < sensor_count; i++) {
-		sum_weighted += self->normalized_value[i] * self->weights[i];
-	}
-
-	for(int i = 0; i < sensor_count; i++) {
-		sum_value += self->normalized_value[i];
-	}
-	if (sum_value > 0.01) {
-		linePosition = (float)(sum_weighted / (sum_value * 10.0f));
-	}
-
-	return linePosition;
-}
 
 uint8_t getVBAT() {
 	uint16_t value_adc;
@@ -1286,6 +660,60 @@ void tofSensorRoutine(uint16_t dev, uint8_t newDev, GPIO_TypeDef* shutPort, uint
 	return;
 }
 
+void mainCalibrateSequence() {
+	uint32_t calibration_timing = HAL_GetTick();
+	line_sensor_Start(&line_sensor);
+	  while ((HAL_GetTick() - calibration_timing) < 2100) {
+		  line_sensor_calibrate(&line_sensor);
+		  if ((HAL_GetTick() - calibration_timing) < 300){
+			  ML_MasterInstance.command.ML_Left_Velocity = 150;
+			  ML_MasterInstance.command.ML_Right_Velocity = -150;
+			  ML_MasterInstance.command.ML_Left_Acceleration = 10000;
+			  ML_MasterInstance.command.ML_Right_Acceleration = 10000;
+			  ML_MainSetMotion(&ML_MasterInstance);
+		  }
+		  else if ((HAL_GetTick() - calibration_timing) < 600){
+			  ML_MasterInstance.command.ML_Left_Velocity = 0;
+			  ML_MasterInstance.command.ML_Right_Velocity = 0;
+
+			  ML_MainSetMotion(&ML_MasterInstance);
+		  }
+		  else if ((HAL_GetTick() - calibration_timing) < 1200){
+			  ML_MasterInstance.command.ML_Left_Velocity = -150;
+			  ML_MasterInstance.command.ML_Right_Velocity = 150;
+			  ML_MainSetMotion(&ML_MasterInstance);
+		  }
+		  else if ((HAL_GetTick() - calibration_timing) < 1800){
+			  ML_MasterInstance.command.ML_Left_Velocity = 0;
+			  ML_MasterInstance.command.ML_Right_Velocity = 0;
+			  ML_MainSetMotion(&ML_MasterInstance);
+			  }
+		  else {
+			  ML_MasterInstance.command.ML_Left_Velocity = 150;
+			  ML_MasterInstance.command.ML_Right_Velocity = -150;
+			  ML_MainSetMotion(&ML_MasterInstance);
+		  }
+	  }
+	  ML_MasterInstance.command.ML_Left_Velocity = 0;
+	  ML_MasterInstance.command.ML_Right_Velocity = 0;
+	  while (ML_MainSetMotion(&ML_MasterInstance) != ML_OK){}
+
+}
+
+void object_detection(ToF_sensor *self) {
+    if ((self->rangeStatus == 0 || self->rangeStatus == 1 )&&
+    		self->distance>= 700 && self->distance <= 900)
+    {
+        if (self->detectConfidence < 5)
+            self->detectConfidence++;
+    }
+
+    if (self->detectConfidence >= 3) {
+    	self->objectDetected = true;
+    }
+
+}
+
 void HAL_TIM_PeriodElapsedCallback(TIM_HandleTypeDef *TIM) {
 	if (TIM->Instance == TIM2) {
 //	ML_MainConnectionUpdate(&ML_MasterInstance.connection, HAL_GetTick());
@@ -1299,8 +727,10 @@ void HAL_TIM_PeriodElapsedCallback(TIM_HandleTypeDef *TIM) {
 			case MAIN_BRANCH_RUN:
 				motion_update = 1;
 				line_sensor_normalize(&line_sensor);
-				test_linePos = getLinePosition(&line_sensor);
-				LineError_To_TargetRPM(test_linePos, &target_rpm_R, &target_rpm_L);
+				linePosition = getLinePosition(&line_sensor);
+				velocityRamp(&BASE_RPM, LF_RPM, LF_ACCEL, line_sensor_dt);
+				LineError_To_TargetRPM(linePosition, &target_rpm_R, &target_rpm_L);
+//				printf("%lu,%.2f,%.0f\r\n",HAL_GetTick(), linePosition, linePID.delta_rpm);
 				ML_MasterInstance.command.ML_Left_Velocity = target_rpm_L;
 				ML_MasterInstance.command.ML_Right_Velocity = target_rpm_R;
 				break;
@@ -1312,12 +742,12 @@ void HAL_TIM_PeriodElapsedCallback(TIM_HandleTypeDef *TIM) {
 
 }
 void HAL_ADC_ConvHalfCpltCallback(ADC_HandleTypeDef *hadc) {
-	if (hadc->Instance == ADC1)
-		line_sensor_average(&line_sensor);
+	if (hadc->Instance == line_sensor.hadc->Instance)
+		line_sensor_average(&line_sensor, 0);
 }
 void HAL_ADC_ConvCpltCallback(ADC_HandleTypeDef *hadc) {
-	if (hadc->Instance == ADC1)
-		line_sensor_average(&line_sensor);
+	if (hadc->Instance == line_sensor.hadc->Instance)
+		line_sensor_average(&line_sensor, 48);
 }
 void HAL_GPIO_EXTI_Callback(uint16_t GPIO_Pin)
 {
@@ -1332,12 +762,13 @@ void HAL_UART_RxCpltCallback(UART_HandleTypeDef *huart) {
     if (huart->Instance == USART1) {
         if (rx_byte == '\n') {
             rx_buffer[rx_index] = '\0';
-            float kp, ki, kd;
-            if (sscanf(rx_buffer, "%f,%f,%f",
-                       &kp, &ki, &kd) == 3) {
-                linePID.Kp = kp;
+            float kp, ki, kd, alpha;
+            if (sscanf(rx_buffer, "%f,%f,%f,%f",
+                       &kp, &ki, &kd, &alpha) == 3) {
+                STRAIGHT_KP = kp;
                 linePID.Ki = ki;
                 linePID.Kd = kd;
+                linePID.alpha = alpha;
             }
 
             rx_index = 0;
