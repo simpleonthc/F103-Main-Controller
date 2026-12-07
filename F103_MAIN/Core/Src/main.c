@@ -114,8 +114,8 @@ int32_t turnStartDistance;
 int32_t branchStartDistance;
 volatile bool pidRst_requested = false;
 
-volatile float STRAIGHT_KP = 8.5;
-volatile float CURVE_KP    = 11.0;
+volatile float STRAIGHT_KP = 8.0;
+volatile float CURVE_KP    = 9.0;
 
 const int16_t weight_straight[sensor_count] = {-300, -180, -60, 60, 180, 300};
 volatile bool stop_requested = false;
@@ -187,13 +187,13 @@ volatile HAL_StatusTypeDef rx_status;
 volatile uint32_t rx_count = 0;
 
 // LINE FOLLOWING CONTROLLER
-linePID_t linePID = { .Kp       = 9.0f,
+linePID_t linePID = { .Kp       = 8.0f,
 					.Ki         = 0.0f,
 					.Kd         = 0.3f,
 					.integral   = 0.0f,
 					.prev_error = 0.0f,
 					.prev_D     = 0.0f,
-					.alpha      = 0.9f };
+					.alpha      = 0.8f };
 int16_t target_rpm_L;
 int16_t target_rpm_R;
 
@@ -324,7 +324,7 @@ int main(void)
   while (1)
   {
 	  int32_t current_distance;
-	  printf("%lu\r\n", ML_MasterInstance.telemetry.DISTANCE);
+//	  printf("%lu\r\n", ML_MasterInstance.telemetry.DISTANCE);
 	  if (stop_requested == true) {
 		  stop_requested = false;
 		  LF_state = MAIN_STOP;
@@ -416,6 +416,7 @@ int main(void)
 			  LF_state = MAIN_OBJECT_SCAN;
 		  }
 
+
 		  break;
 
 	  case MAIN_OBJECT_SCAN:
@@ -429,28 +430,33 @@ int main(void)
 			  VL53L1X_GetDistance(ToF_left.op_addr, &ToF_left.distance);
 
 			  object_detection(&ToF_left);
-			  if (ToF_left.objectDetected == true) {
-				  for (uint8_t i = 0; i < sensor_count / 2; i++) {
-					  line_sensor.weights[i] = weight_straight[i] * TRIM_RATIO;
+
+			  if ((current_distance - objectDetectDistance) >= 300) {
+				  if (ToF_left.objectDetected == true) {
+					  for (uint8_t i = 0; i < sensor_count / 2; i++) {
+						  line_sensor.weights[i] = weight_straight[i] * TRIM_RATIO;
+					  }
+					  pidRst_requested = true;
+					  turnStartDistance = ML_MasterInstance.telemetry.DISTANCE;
+					  LF_state = MAIN_TURN;
+
 				  }
-				  pidRst_requested = true;
-				  turnStartDistance = ML_MasterInstance.telemetry.DISTANCE;
-				  LF_state = MAIN_TURN;
+				  else {
+					  for (uint8_t i = sensor_count / 2; i < sensor_count; i++) {
+						  line_sensor.weights[i] = weight_straight[i] * TRIM_RATIO;
+					  }
+					  pidRst_requested = true;
+					  turnStartDistance = ML_MasterInstance.telemetry.DISTANCE;
+					  LF_state = MAIN_TURN;
+				  }
+
 
 			  }
-			  else if ((current_distance - objectDetectDistance) >= 300) {
-				  for (uint8_t i = sensor_count / 2; i < sensor_count; i++) {
-					  line_sensor.weights[i] = weight_straight[i] * TRIM_RATIO;
-				  }
-				  pidRst_requested = true;
-				  turnStartDistance = ML_MasterInstance.telemetry.DISTANCE;
-				  LF_state = MAIN_TURN;
-			  }
-			  VL53L1X_GetSignalRate(ToF_left.op_addr, &tofsignal);
-			  VL53L1X_GetAmbientRate(ToF_left.op_addr, &ambient);
-//	  		  VL53L1X_GetSpadNb(ToF_left.op_addr, &spad_count);
-			  printf("d %hu c %hu s %hu\n\r", ToF_left.distance,
-					  ToF_left.detectConfidence, ToF_left.rangeStatus);
+//			  VL53L1X_GetSignalRate(ToF_left.op_addr, &tofsignal);
+//			  VL53L1X_GetAmbientRate(ToF_left.op_addr, &ambient);
+////	  		  VL53L1X_GetSpadNb(ToF_left.op_addr, &spad_count);
+//			  printf("d %hu c %hu s %hu\n\r", ToF_left.distance,
+//					  ToF_left.detectConfidence, ToF_left.rangeStatus);
 			  VL53L1X_ClearInterrupt(ToF_left.op_addr);
 
 		  }
@@ -464,6 +470,7 @@ int main(void)
 			  for (uint8_t i = 0; i < sensor_count; i++) {
 				  line_sensor.weights[i] = weight_straight[i];
 			  }
+			  pidRst_requested = true;
 			  branchStartDistance = ML_MasterInstance.telemetry.DISTANCE;
 			  LF_state = MAIN_BRANCH_RUN;
 		  }
@@ -497,10 +504,11 @@ int main(void)
 	  }
 
 
-	if (enableMotion && motion_update) {
-		  ML_MainSetMotion(&ML_MasterInstance);
-		  motion_update = 0;
-	  }
+	if ( enableMotion && motion_update ) {
+		if( ML_MainSetMotion(&ML_MasterInstance) == ML_OK ) {
+			motion_update = 0;
+		}
+	}
 
 
 	  VBAT = getVBAT();
@@ -685,6 +693,7 @@ bool mainCalibrateSequence() {
 		}
 		line_sensor_Start(&line_sensor);
 		calibration_timing = HAL_GetTick();
+		now = calibration_timing;
 		calibration_started = true;
 	}
 
@@ -719,7 +728,10 @@ bool mainCalibrateSequence() {
 	  else {
 		  ML_MasterInstance.command.ML_Left_Velocity = 0;
 		  ML_MasterInstance.command.ML_Right_Velocity = 0;
-		  return true;
+		  if (ML_MainSetMotion(&ML_MasterInstance) == ML_OK) {
+			  calibration_started = false;
+			  return true;
+		  }
 	  }
 	  return false;
 }
@@ -744,6 +756,8 @@ void HAL_TIM_PeriodElapsedCallback(TIM_HandleTypeDef *TIM) {
 		switch (LF_state)
 		{
 		case MAIN_CALIBRATE:
+			motion_update = 1;
+			break;
 		case MAIN_OBJECT_SCAN:
 		case MAIN_RUN:
 		case MAIN_TURN:
@@ -755,6 +769,7 @@ void HAL_TIM_PeriodElapsedCallback(TIM_HandleTypeDef *TIM) {
 				  linePID.D = 0;
 				  linePID.prev_D = 0;
 				  linePID.I = 0;
+				  linePID.integral = 0;
 				  linePID.prev_error = linePosition;
 				  pidRst_requested = false;
 			  }
