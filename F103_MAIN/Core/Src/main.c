@@ -100,15 +100,16 @@ typedef struct {
 
 /* USER CODE BEGIN PV */
 volatile main_state LF_state;
-uint16_t BASE_RPM = 0;
-uint16_t LF_RPM, LF_ACCEL = 0;
+volatile uint16_t BASE_RPM = 0;
+volatile uint16_t LF_RPM, LF_ACCEL = 0;
 int32_t lineTrackStartDistance;
 int32_t objectDetectDistance;
 int32_t turnStartDistance;
 int32_t branchStartDistance;
+volatile bool pidRst_requested = false;
 
-volatile float STRAIGHT_KP = 10.0;
-float CURVE_KP    = 12.0;
+volatile float STRAIGHT_KP = 19.0;
+volatile float CURVE_KP    = 11.0;
 
 const int16_t weight_straight[sensor_count] = {-300, -180, -60, 60, 180, 300};
 volatile bool stop_requested = false;
@@ -179,7 +180,7 @@ volatile HAL_StatusTypeDef rx_status;
 volatile uint32_t rx_count = 0;
 
 // LINE FOLLOWING CONTROLLER
-linePID_t linePID = { .Kp       = 11.0f,
+linePID_t linePID = { .Kp       = 10.0f,
 					.Ki         = 0.0f,
 					.Kd         = 0.3f,
 					.integral   = 0.0f,
@@ -202,7 +203,7 @@ static inline float clamp_f(float val, float min, float max);
 void LineError_To_TargetRPM(float line_error, int16_t *target_rpm_L, int16_t *target_rpm_R);
 void mainCalibrateSequence();
 void object_detection(ToF_sensor *self);
-void velocityRamp(uint16_t *current_setpoint,
+void velocityRamp(volatile uint16_t *current_setpoint,
 		uint16_t target, uint16_t rate, float dt_ms) {
 
 	uint16_t step = (uint16_t)(rate * dt_ms / 1000.0f);
@@ -272,11 +273,11 @@ int main(void)
 				   ToF_left.shutPin);
 
   HAL_Delay(10);
-//  tofSensorRoutine(ToF_right.init_addr,
-//  		  	  	   ToF_right.op_addr,
-//  				   ToF_right.shutPort,
-//  				   ToF_right.shutPin);
-//  VL53L1X_StartRanging(ToF_right.op_addr);
+  tofSensorRoutine(ToF_right.init_addr,
+  		  	  	   ToF_right.op_addr,
+  				   ToF_right.shutPort,
+  				   ToF_right.shutPin);
+  VL53L1X_StartRanging(ToF_right.op_addr);
 
   // ADC START
   dbg_printf("IR SENSOR INITIALIZATION\n\r");
@@ -318,6 +319,15 @@ int main(void)
 		  stop_requested = false;
 		  LF_state = MAIN_STOP;
 	  }
+	  if (pidRst_requested == true) {
+		  linePID.D = 0;
+		  linePID.prev_D = 0;
+		  linePID.I = 0;
+		  linePID.prev_error = linePosition;
+
+		  pidRst_requested = false;
+
+	  }
 	switch (LF_state)
 	{
 	  case MAIN_INITIALIZATION:
@@ -334,6 +344,7 @@ int main(void)
 		  for (uint8_t i = 0; i < sensor_count; i++) {
 			  line_sensor.weights[i] = weight_straight[i];
 		  }
+
 		  lineTrackStartDistance = 0;
 		  ToF_left.detectConfidence = 0;
 		  ToF_left.objectDetected = false;
@@ -348,6 +359,7 @@ int main(void)
 		  break;
 
 	  case MAIN_CALIBRATE:
+		  HAL_Delay(500);
 		  mainCalibrateSequence();
 		  LF_state = MAIN_READY;
 		  break;
@@ -365,6 +377,7 @@ int main(void)
 			  linePID.integral = 0;
 			  linePID.prev_error = 0;
 
+			  HAL_Delay(500);
 			  LF_state = MAIN_RUN;
 		  }
 		  break;
@@ -385,7 +398,7 @@ int main(void)
 			  linePID.Kp = STRAIGHT_KP;
 			  LF_ACCEL = 3000;
 			  LF_RPM = 250;
-//			  BASE_RPM = 250;
+
 			  ToF_left.rangeStatus = 0;
 			  ToF_left.detectConfidence = 0;
 			  ToF_left.objectDetected = false;
@@ -414,6 +427,7 @@ int main(void)
 				  for (uint8_t i = 0; i < sensor_count / 2; i++) {
 					  line_sensor.weights[i] = weight_straight[i] * TRIM_RATIO;
 				  }
+				  pidRst_requested = true;
 				  turnStartDistance = ML_MasterInstance.telemetry.DISTANCE;
 				  LF_state = MAIN_TURN;
 
@@ -422,14 +436,15 @@ int main(void)
 				  for (uint8_t i = sensor_count / 2; i < sensor_count; i++) {
 					  line_sensor.weights[i] = weight_straight[i] * TRIM_RATIO;
 				  }
+				  pidRst_requested = true;
 				  turnStartDistance = ML_MasterInstance.telemetry.DISTANCE;
 				  LF_state = MAIN_TURN;
 			  }
 			  VL53L1X_GetSignalRate(ToF_left.op_addr, &tofsignal);
 			  VL53L1X_GetAmbientRate(ToF_left.op_addr, &ambient);
 //	  		  VL53L1X_GetSpadNb(ToF_left.op_addr, &spad_count);
-//			  printf("d %hu c %hu s %hu\n\r", ToF_left.distance,
-//					  ToF_left.detectConfidence, ToF_left.rangeStatus);
+			  printf("d %hu c %hu s %hu\n\r", ToF_left.distance,
+					  ToF_left.detectConfidence, ToF_left.rangeStatus);
 			  VL53L1X_ClearInterrupt(ToF_left.op_addr);
 
 		  }
@@ -762,13 +777,14 @@ void HAL_UART_RxCpltCallback(UART_HandleTypeDef *huart) {
     if (huart->Instance == USART1) {
         if (rx_byte == '\n') {
             rx_buffer[rx_index] = '\0';
-            float kp, ki, kd, alpha;
-            if (sscanf(rx_buffer, "%f,%f,%f,%f",
-                       &kp, &ki, &kd, &alpha) == 3) {
+            float kp, ki, kd, alpha, ckp;
+            if (sscanf(rx_buffer, "%f,%f,%f,%f,%f",
+                       &kp, &ki, &kd, &alpha, &ckp) == 5) {
                 STRAIGHT_KP = kp;
                 linePID.Ki = ki;
                 linePID.Kd = kd;
                 linePID.alpha = alpha;
+                CURVE_KP   = ckp;
             }
 
             rx_index = 0;
