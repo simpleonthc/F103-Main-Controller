@@ -16,6 +16,7 @@
 #include "tim.h"
 #include "usart.h"
 #include "gpio.h"
+
 /* Private includes ----------------------------------------------------------*/
 /* USER CODE BEGIN Includes */
 #include <stdbool.h>
@@ -83,6 +84,8 @@ typedef struct {
 #define MAX_INTEGRAL    100.0f
 #define TRIM_RATIO      2.0f
 
+#define BASE_SPEED      350
+
 
 /* USER CODE END PD */
 
@@ -102,13 +105,16 @@ typedef struct {
 volatile main_state LF_state;
 volatile uint16_t BASE_RPM = 0;
 volatile uint16_t LF_RPM, LF_ACCEL = 0;
+bool enableMotion = false;
+uint32_t calibration_timing = 0;
+bool calibration_started = false;
 int32_t lineTrackStartDistance;
 int32_t objectDetectDistance;
 int32_t turnStartDistance;
 int32_t branchStartDistance;
 volatile bool pidRst_requested = false;
 
-volatile float STRAIGHT_KP = 19.0;
+volatile float STRAIGHT_KP = 8.5;
 volatile float CURVE_KP    = 11.0;
 
 const int16_t weight_straight[sensor_count] = {-300, -180, -60, 60, 180, 300};
@@ -120,6 +126,7 @@ volatile bool stop_requested = false;
 Buzzer_HandleTypeDef hbuzzer;
 
 // VL53L1X TOF SENSOR
+
 ToF_sensor ToF_left = {
 		.init_addr  = 0x52,
 		.op_addr    = 0x52,
@@ -180,7 +187,7 @@ volatile HAL_StatusTypeDef rx_status;
 volatile uint32_t rx_count = 0;
 
 // LINE FOLLOWING CONTROLLER
-linePID_t linePID = { .Kp       = 10.0f,
+linePID_t linePID = { .Kp       = 9.0f,
 					.Ki         = 0.0f,
 					.Kd         = 0.3f,
 					.integral   = 0.0f,
@@ -201,7 +208,7 @@ uint8_t getVBAT();
 void startupSound();
 static inline float clamp_f(float val, float min, float max);
 void LineError_To_TargetRPM(float line_error, int16_t *target_rpm_L, int16_t *target_rpm_R);
-void mainCalibrateSequence();
+bool mainCalibrateSequence();
 void object_detection(ToF_sensor *self);
 void velocityRamp(volatile uint16_t *current_setpoint,
 		uint16_t target, uint16_t rate, float dt_ms) {
@@ -267,17 +274,20 @@ int main(void)
   // Start UART for BLE
   rx_status = HAL_UART_Receive_IT(&huart1, &rx_byte, 1);
 
-  tofSensorRoutine(ToF_left.init_addr,
-		  	  	   ToF_left.op_addr,
-				   ToF_left.shutPort,
-				   ToF_left.shutPin);
-
+  HAL_GPIO_WritePin(ToF_left.shutPort, ToF_left.shutPin, GPIO_PIN_RESET);
+  HAL_GPIO_WritePin(ToF_right.shutPort, ToF_right.shutPin, GPIO_PIN_RESET);
   HAL_Delay(10);
+
+
   tofSensorRoutine(ToF_right.init_addr,
   		  	  	   ToF_right.op_addr,
   				   ToF_right.shutPort,
   				   ToF_right.shutPin);
-  VL53L1X_StartRanging(ToF_right.op_addr);
+  HAL_Delay(10);
+  tofSensorRoutine(ToF_left.init_addr,
+		  	  	   ToF_left.op_addr,
+				   ToF_left.shutPort,
+				   ToF_left.shutPin);
 
   // ADC START
   dbg_printf("IR SENSOR INITIALIZATION\n\r");
@@ -314,26 +324,19 @@ int main(void)
   while (1)
   {
 	  int32_t current_distance;
-
+	  printf("%lu\r\n", ML_MasterInstance.telemetry.DISTANCE);
 	  if (stop_requested == true) {
 		  stop_requested = false;
 		  LF_state = MAIN_STOP;
 	  }
-	  if (pidRst_requested == true) {
-		  linePID.D = 0;
-		  linePID.prev_D = 0;
-		  linePID.I = 0;
-		  linePID.prev_error = linePosition;
 
-		  pidRst_requested = false;
-
-	  }
 	switch (LF_state)
 	{
 	  case MAIN_INITIALIZATION:
 		  break;
 
 	  case MAIN_STOP:
+		  enableMotion = false;
 		  BASE_RPM = 0;
 		  LF_RPM = 0;
 		  ML_MasterInstance.command.ML_Left_Velocity = 0;
@@ -353,18 +356,23 @@ int main(void)
 
 	  case MAIN_STANDBY:
 		  if (HAL_GPIO_ReadPin(BTN1_GPIO_Port, BTN1_Pin) == GPIO_PIN_SET) {
+			  calibration_started = false;
+			  calibration_timing = HAL_GetTick();
 			  LF_state = MAIN_CALIBRATE;
 		  }
 		  debug_HB(200);
 		  break;
 
 	  case MAIN_CALIBRATE:
-		  HAL_Delay(500);
-		  mainCalibrateSequence();
-		  LF_state = MAIN_READY;
+		  enableMotion = true;
+		  if (mainCalibrateSequence() == true) {
+			  LF_state = MAIN_READY;
+		  }
+
 		  break;
 
 	  case MAIN_READY:
+		  enableMotion = true;
 		  ML_MasterInstance.command.ML_Left_Velocity = 0;
 		  ML_MasterInstance.command.ML_Right_Velocity = 0;
 		  ML_MainSetMotion(&ML_MasterInstance);
@@ -383,15 +391,16 @@ int main(void)
 		  break;
 
 	  case MAIN_RUN:
+		  enableMotion = true;
 		  linePID.Kp = STRAIGHT_KP;
 		  current_distance = ML_MasterInstance.telemetry.DISTANCE;
 		  if ((current_distance - lineTrackStartDistance) <= 1900) {
 			  LF_ACCEL = 1000;
-			  LF_RPM = 500;
+			  LF_RPM = 400;
 		  }
 		  else if ((current_distance - lineTrackStartDistance) <= 3900) {
 			  LF_ACCEL = 1500;
-			  LF_RPM = 390;
+			  LF_RPM = 350;
 			  linePID.Kp = CURVE_KP;
 		  }
 		  else {
@@ -407,13 +416,10 @@ int main(void)
 			  LF_state = MAIN_OBJECT_SCAN;
 		  }
 
-		  if (motion_update) {
-			  ML_MainSetMotion(&ML_MasterInstance);
-			  motion_update = 0;
-		  }
 		  break;
 
 	  case MAIN_OBJECT_SCAN:
+		  enableMotion = true;
 		  current_distance = ML_MasterInstance.telemetry.DISTANCE;
 
 		  VL53L1X_CheckForDataReady(ToF_left.op_addr, &ToF_left.rangeDataReady);
@@ -449,13 +455,10 @@ int main(void)
 
 		  }
 
-		  if (motion_update) {
-			  ML_MainSetMotion(&ML_MasterInstance);
-			  motion_update = 0;
-		  }
 		  break;
 
 	  case MAIN_TURN:
+		  enableMotion = true;
 		  current_distance = ML_MasterInstance.telemetry.DISTANCE;
 		  if ((current_distance - turnStartDistance) >= 200) {
 			  for (uint8_t i = 0; i < sensor_count; i++) {
@@ -465,22 +468,19 @@ int main(void)
 			  LF_state = MAIN_BRANCH_RUN;
 		  }
 
-		  if (motion_update) {
-			  ML_MainSetMotion(&ML_MasterInstance);
-			  motion_update = 0;
-		  }
 		  break;
 
 	  case MAIN_BRANCH_RUN:
+		  enableMotion = true;
 		  current_distance = ML_MasterInstance.telemetry.DISTANCE;
 		  if ( (current_distance - branchStartDistance) <= 700) {
 			  LF_ACCEL = 800;
-			  LF_RPM = 350;
+			  LF_RPM = 300;
 		  }
 
 		  else {
 			  LF_ACCEL = 2000;
-			  LF_RPM = 450;
+			  LF_RPM = 350;
 		  }
 
 		  if( ((current_distance - lineTrackStartDistance) >= 6000) &&
@@ -493,13 +493,15 @@ int main(void)
 			  stop_requested = true;
 		  }
 
-
-		  if (motion_update) {
-			  ML_MainSetMotion(&ML_MasterInstance);
-			  motion_update = 0;
-		  }
 		  break;
 	  }
+
+
+	if (enableMotion && motion_update) {
+		  ML_MainSetMotion(&ML_MasterInstance);
+		  motion_update = 0;
+	  }
+
 
 	  VBAT = getVBAT();
     /* USER CODE END WHILE */
@@ -602,9 +604,9 @@ void LineError_To_TargetRPM(float line_error, int16_t *target_rpm_L, int16_t *ta
 	      linePID.prev_error = line_error;
 
 	      linePID.filtered_D = linePID.D * (1-linePID.alpha) + linePID.prev_D * (linePID.alpha);
-	      linePID.prev_D = linePID.D;
+	      linePID.prev_D = linePID.filtered_D;
 
-	      linePID.delta_rpm = clamp_f(linePID.P + linePID.I + linePID.D, -MAX_CORRECTION, MAX_CORRECTION);
+	      linePID.delta_rpm = clamp_f(linePID.P + linePID.I + linePID.filtered_D, -MAX_CORRECTION, MAX_CORRECTION);
 
 	      *target_rpm_L = (int16_t)clamp_f(BASE_RPM + linePID.delta_rpm, MIN_RPM, MAX_RPM);
 	      *target_rpm_R = (int16_t)clamp_f(BASE_RPM - linePID.delta_rpm, MIN_RPM, MAX_RPM);
@@ -675,44 +677,51 @@ void tofSensorRoutine(uint16_t dev, uint8_t newDev, GPIO_TypeDef* shutPort, uint
 	return;
 }
 
-void mainCalibrateSequence() {
-	uint32_t calibration_timing = HAL_GetTick();
-	line_sensor_Start(&line_sensor);
-	  while ((HAL_GetTick() - calibration_timing) < 2100) {
-		  line_sensor_calibrate(&line_sensor);
-		  if ((HAL_GetTick() - calibration_timing) < 300){
-			  ML_MasterInstance.command.ML_Left_Velocity = 150;
-			  ML_MasterInstance.command.ML_Right_Velocity = -150;
-			  ML_MasterInstance.command.ML_Left_Acceleration = 10000;
-			  ML_MasterInstance.command.ML_Right_Acceleration = 10000;
-			  ML_MainSetMotion(&ML_MasterInstance);
-		  }
-		  else if ((HAL_GetTick() - calibration_timing) < 600){
-			  ML_MasterInstance.command.ML_Left_Velocity = 0;
-			  ML_MasterInstance.command.ML_Right_Velocity = 0;
+bool mainCalibrateSequence() {
+	uint32_t now = HAL_GetTick();
+	if(calibration_started == false) {
+		if ((now - calibration_timing) < 500) {
+			return false;
+		}
+		line_sensor_Start(&line_sensor);
+		calibration_timing = HAL_GetTick();
+		calibration_started = true;
+	}
 
-			  ML_MainSetMotion(&ML_MasterInstance);
-		  }
-		  else if ((HAL_GetTick() - calibration_timing) < 1200){
-			  ML_MasterInstance.command.ML_Left_Velocity = -150;
-			  ML_MasterInstance.command.ML_Right_Velocity = 150;
-			  ML_MainSetMotion(&ML_MasterInstance);
-		  }
-		  else if ((HAL_GetTick() - calibration_timing) < 1800){
-			  ML_MasterInstance.command.ML_Left_Velocity = 0;
-			  ML_MasterInstance.command.ML_Right_Velocity = 0;
-			  ML_MainSetMotion(&ML_MasterInstance);
-			  }
-		  else {
-			  ML_MasterInstance.command.ML_Left_Velocity = 150;
-			  ML_MasterInstance.command.ML_Right_Velocity = -150;
-			  ML_MainSetMotion(&ML_MasterInstance);
-		  }
+	  line_sensor_calibrate(&line_sensor);
+	  if ((now - calibration_timing) < 300){
+		  ML_MasterInstance.command.ML_Left_Velocity = 150;
+		  ML_MasterInstance.command.ML_Right_Velocity = -150;
+		  ML_MasterInstance.command.ML_Left_Acceleration = 10000;
+		  ML_MasterInstance.command.ML_Right_Acceleration = 10000;
+
 	  }
-	  ML_MasterInstance.command.ML_Left_Velocity = 0;
-	  ML_MasterInstance.command.ML_Right_Velocity = 0;
-	  while (ML_MainSetMotion(&ML_MasterInstance) != ML_OK){}
+	  else if ((now - calibration_timing) < 600){
+		  ML_MasterInstance.command.ML_Left_Velocity = 0;
+		  ML_MasterInstance.command.ML_Right_Velocity = 0;
 
+	  }
+	  else if ((now - calibration_timing) < 1200){
+		  ML_MasterInstance.command.ML_Left_Velocity = -150;
+		  ML_MasterInstance.command.ML_Right_Velocity = 150;
+
+	  }
+	  else if ((now - calibration_timing) < 1800){
+		  ML_MasterInstance.command.ML_Left_Velocity = 0;
+		  ML_MasterInstance.command.ML_Right_Velocity = 0;
+
+		  }
+	  else if ((now - calibration_timing) < 2100) {
+		  ML_MasterInstance.command.ML_Left_Velocity = 150;
+		  ML_MasterInstance.command.ML_Right_Velocity = -150;
+
+	  }
+	  else {
+		  ML_MasterInstance.command.ML_Left_Velocity = 0;
+		  ML_MasterInstance.command.ML_Right_Velocity = 0;
+		  return true;
+	  }
+	  return false;
 }
 
 void object_detection(ToF_sensor *self) {
@@ -734,23 +743,27 @@ void HAL_TIM_PeriodElapsedCallback(TIM_HandleTypeDef *TIM) {
 //	ML_MainConnectionUpdate(&ML_MasterInstance.connection, HAL_GetTick());
 		switch (LF_state)
 		{
-			case MAIN_CALIBRATE:
-				break;
-			case MAIN_OBJECT_SCAN:
-			case MAIN_RUN:
-			case MAIN_TURN:
-			case MAIN_BRANCH_RUN:
-				motion_update = 1;
-				line_sensor_normalize(&line_sensor);
-				linePosition = getLinePosition(&line_sensor);
-				velocityRamp(&BASE_RPM, LF_RPM, LF_ACCEL, line_sensor_dt);
-				LineError_To_TargetRPM(linePosition, &target_rpm_R, &target_rpm_L);
+		case MAIN_CALIBRATE:
+		case MAIN_OBJECT_SCAN:
+		case MAIN_RUN:
+		case MAIN_TURN:
+		case MAIN_BRANCH_RUN:
+			motion_update = 1;
+			line_sensor_normalize(&line_sensor);
+			linePosition = getLinePosition(&line_sensor);
+			  if (pidRst_requested == true) {
+				  linePID.D = 0;
+				  linePID.prev_D = 0;
+				  linePID.I = 0;
+				  linePID.prev_error = linePosition;
+				  pidRst_requested = false;
+			  }
+			velocityRamp(&BASE_RPM, LF_RPM, LF_ACCEL, line_sensor_dt);
+			LineError_To_TargetRPM(linePosition, &target_rpm_R, &target_rpm_L);
 //				printf("%lu,%.2f,%.0f\r\n",HAL_GetTick(), linePosition, linePID.delta_rpm);
-				ML_MasterInstance.command.ML_Left_Velocity = target_rpm_L;
-				ML_MasterInstance.command.ML_Right_Velocity = target_rpm_R;
-				break;
-			default:
-				break;
+			ML_MasterInstance.command.ML_Left_Velocity = target_rpm_L;
+			ML_MasterInstance.command.ML_Right_Velocity = target_rpm_R;
+			break;
 		}
 
 	}

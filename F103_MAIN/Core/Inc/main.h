@@ -77,14 +77,12 @@ void Error_Handler(void);
 #define A5_GPIO_Port GPIOA
 #define A6_Pin GPIO_PIN_7
 #define A6_GPIO_Port GPIOA
-#define SHUT2_Pin GPIO_PIN_5
-#define SHUT2_GPIO_Port GPIOC
 #define BUZZER_Pin GPIO_PIN_0
 #define BUZZER_GPIO_Port GPIOB
 #define IR_Pin GPIO_PIN_1
 #define IR_GPIO_Port GPIOB
-#define SHUT2B13_Pin GPIO_PIN_13
-#define SHUT2B13_GPIO_Port GPIOB
+#define SHUT2_Pin GPIO_PIN_13
+#define SHUT2_GPIO_Port GPIOB
 #define SHUT1_Pin GPIO_PIN_14
 #define SHUT1_GPIO_Port GPIOB
 #define INT2_Pin GPIO_PIN_15

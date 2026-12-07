@@ -76,7 +76,7 @@ typedef struct {
 	uint8_t FAULT;
 	uint8_t STATUS;
 
-	int32_t DISTANCE;
+	volatile int32_t DISTANCE;
 }ML_Telemetry;
 
 typedef struct {

@@ -51,20 +51,20 @@ void MX_GPIO_Init(void)
   __HAL_RCC_GPIOB_CLK_ENABLE();
 
   /*Configure GPIO pin Output Level */
-  HAL_GPIO_WritePin(GPIOC, HB_Pin|ACT2_Pin|ACT1_Pin|SHUT2_Pin, GPIO_PIN_RESET);
+  HAL_GPIO_WritePin(GPIOC, HB_Pin|ACT2_Pin|ACT1_Pin, GPIO_PIN_RESET);
 
   /*Configure GPIO pin Output Level */
-  HAL_GPIO_WritePin(GPIOB, IR_Pin|SHUT2B13_Pin|SHUT1_Pin, GPIO_PIN_RESET);
+  HAL_GPIO_WritePin(GPIOB, IR_Pin|SHUT2_Pin|SHUT1_Pin, GPIO_PIN_RESET);
 
-  /*Configure GPIO pins : HB_Pin ACT2_Pin ACT1_Pin SHUT2_Pin */
-  GPIO_InitStruct.Pin = HB_Pin|ACT2_Pin|ACT1_Pin|SHUT2_Pin;
+  /*Configure GPIO pins : HB_Pin ACT2_Pin ACT1_Pin */
+  GPIO_InitStruct.Pin = HB_Pin|ACT2_Pin|ACT1_Pin;
   GPIO_InitStruct.Mode = GPIO_MODE_OUTPUT_PP;
   GPIO_InitStruct.Pull = GPIO_NOPULL;
   GPIO_InitStruct.Speed = GPIO_SPEED_FREQ_LOW;
   HAL_GPIO_Init(GPIOC, &GPIO_InitStruct);
 
-  /*Configure GPIO pins : IR_Pin SHUT2B13_Pin SHUT1_Pin */
-  GPIO_InitStruct.Pin = IR_Pin|SHUT2B13_Pin|SHUT1_Pin;
+  /*Configure GPIO pins : IR_Pin SHUT2_Pin SHUT1_Pin */
+  GPIO_InitStruct.Pin = IR_Pin|SHUT2_Pin|SHUT1_Pin;
   GPIO_InitStruct.Mode = GPIO_MODE_OUTPUT_PP;
   GPIO_InitStruct.Pull = GPIO_NOPULL;
   GPIO_InitStruct.Speed = GPIO_SPEED_FREQ_LOW;
