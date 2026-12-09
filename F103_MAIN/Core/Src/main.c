@@ -105,6 +105,7 @@ typedef struct {
 volatile main_state LF_state;
 volatile uint16_t BASE_RPM = 0;
 volatile uint16_t LF_RPM, LF_ACCEL = 0;
+uint32_t telemetry_timing = 0;
 bool enableMotion = false;
 uint8_t stop_reason = 0;
 uint32_t calibration_timing = 0;
@@ -115,8 +116,8 @@ int32_t turnStartDistance;
 int32_t branchStartDistance;
 volatile bool pidRst_requested = false;
 
-volatile float STRAIGHT_KP = 5.0;
-volatile float CURVE_KP    = 5.0;
+volatile float STRAIGHT_KP = 6.5;
+volatile float CURVE_KP    = 6.5;
 
 const int16_t weight_straight[sensor_count] = {-300, -180, -60, 60, 180, 300};
 volatile bool stop_requested = false;
@@ -190,11 +191,11 @@ volatile uint32_t rx_count = 0;
 // LINE FOLLOWING CONTROLLER
 linePID_t linePID = { .Kp       = 5.0f,
 					.Ki         = 0.0f,
-					.Kd         = 0.4f,
+					.Kd         = 0.45f,
 					.integral   = 0.0f,
 					.prev_error = 0.0f,
 					.prev_D     = 0.0f,
-					.alpha      = 0.8f };
+					.alpha      = 0.75f };
 int16_t target_rpm_L;
 int16_t target_rpm_R;
 
@@ -367,8 +368,7 @@ int main(void)
 	  case MAIN_CALIBRATE:
 		  enableMotion = true;
 		  if (mainCalibrateSequence() == true) {
-			  ML_MasterInstance.command.ML_Left_Acceleration = 1500;
-			  ML_MasterInstance.command.ML_Right_Acceleration = 1500;
+
 			  LF_state = MAIN_READY;
 		  }
 
@@ -387,7 +387,8 @@ int main(void)
 			  lineTrackStartDistance = ML_MasterInstance.telemetry.DISTANCE;
 			  linePID.integral = 0;
 			  linePID.prev_error = 0;
-
+			  ML_MasterInstance.command.ML_Left_Acceleration = 1500;
+			  ML_MasterInstance.command.ML_Right_Acceleration = 1500;
 			  HAL_Delay(500);
 			  LF_state = MAIN_RUN;
 		  }
@@ -395,20 +396,21 @@ int main(void)
 
 	  case MAIN_RUN:
 		  enableMotion = true;
-		  linePID.Kp = STRAIGHT_KP;
+
 		  current_distance = ML_MasterInstance.telemetry.DISTANCE;
 		  if ((current_distance - lineTrackStartDistance) <= 1900) {
 			  LF_ACCEL = 1000;
 			  LF_RPM = 400;
+			  linePID.Kp = STRAIGHT_KP;
 		  }
 		  else if ((current_distance - lineTrackStartDistance) <= 3900) {
 			  LF_ACCEL = 1500;
-			  LF_RPM = 350;
+			  LF_RPM = 320;
 			  linePID.Kp = CURVE_KP;
 		  }
 		  else {
 			  linePID.Kp = STRAIGHT_KP;
-			  LF_ACCEL = 3000;
+			  LF_ACCEL = 2000;
 			  LF_RPM = 250;
 
 			  ToF_left.rangeStatus = 0;
@@ -483,12 +485,12 @@ int main(void)
 		  enableMotion = true;
 		  current_distance = ML_MasterInstance.telemetry.DISTANCE;
 		  if ( (current_distance - branchStartDistance) <= 700) {
-			  LF_ACCEL = 800;
+			  LF_ACCEL = 1000;
 			  LF_RPM = 300;
 		  }
 
 		  else {
-			  LF_ACCEL = 2000;
+			  LF_ACCEL = 1000;
 			  LF_RPM = 350;
 		  }
 
@@ -522,8 +524,11 @@ int main(void)
 	    }
 	}
 
-
-	  VBAT = getVBAT();
+//	if ((HAL_GetTick() - telemetry_timing) >= 500) {
+//	  VBAT = getVBAT();
+//	  printf("Bat: %uV %uV\n", VBAT, ML_MasterInstance.telemetry.VBAT);
+//	  telemetry_timing = HAL_GetTick();
+//	}
     /* USER CODE END WHILE */
 
     /* USER CODE BEGIN 3 */
