@@ -55,6 +55,8 @@ typedef struct {
 	uint8_t rangeDataReady;
 	uint8_t detectConfidence;
 	bool objectDetected;
+
+	uint8_t roicenter;
 }ToF_sensor;
 
 typedef struct {
@@ -128,18 +130,25 @@ volatile bool stop_requested = false;
 Buzzer_HandleTypeDef hbuzzer;
 
 // VL53L1X TOF SENSOR
-
+uint32_t tof_poll_tick = 0;
+bool tof_poll_side = false;
 ToF_sensor ToF_left = {
 		.init_addr  = 0x52,
 		.op_addr    = 0x52,
 		.shutPort   = SHUT1_GPIO_Port,
 		.shutPin    = SHUT1_Pin,
+		.intPort    = INT1_GPIO_Port,
+		.intPin     = INT1_Pin,
+		.roicenter  = 179
 };
 ToF_sensor ToF_right = {
 		.init_addr   = 0x52,
 		.op_addr     = 0x54,
 		.shutPort    = SHUT2_GPIO_Port,
 		.shutPin     = SHUT2_Pin,
+		.intPort     = INT2_GPIO_Port,
+		.intPin      = INT2_Pin,
+		.roicenter   = 211
 };
 
 VL53L1X_ERROR VL53L1X_status;
@@ -199,13 +208,30 @@ linePID_t linePID = { .Kp       = 5.0f,
 int16_t target_rpm_L;
 int16_t target_rpm_R;
 
+// Execution time validation
+volatile uint32_t exec_cycles = 0;
+volatile uint32_t exec_cycles_max = 0;
+
+volatile float exec_time_us = 0;
+volatile float exec_time_max_us = 0;
+
+uint32_t prev_tick = 0;
+uint8_t jitter_initialized = 0;
+
+volatile uint32_t period_cycles = 0;
+volatile float period_us = 0;
+volatile float jitter_us = 0;
+
+volatile float jitter_min_us = 0;
+volatile float jitter_max_us = 0;
+
 /* USER CODE END PV */
 
 /* Private function prototypes -----------------------------------------------*/
 void SystemClock_Config(void);
 /* USER CODE BEGIN PFP */
 void debug_HB(uint16_t period);
-void tofSensorRoutine(uint16_t dev, uint8_t newDev, GPIO_TypeDef* shutPort, uint16_t shutPin);
+void tofSensorRoutine(uint16_t dev, uint8_t newDev, GPIO_TypeDef* shutPort, uint16_t shutPin, uint8_t roicenter);
 uint8_t getVBAT();
 void startupSound();
 static inline float clamp_f(float val, float min, float max);
@@ -226,6 +252,24 @@ void velocityRamp(volatile uint16_t *current_setpoint,
 		*current_setpoint = target;
 	}
 
+}
+void DWT_Init(void)
+{
+    CoreDebug->DEMCR |= CoreDebug_DEMCR_TRCENA_Msk;
+    DWT->CYCCNT = 0;
+    DWT->CTRL |= DWT_CTRL_CYCCNTENA_Msk;
+}
+
+void tof_update(ToF_sensor *self) {
+//	VL53L1X_CheckForDataReady(self->op_addr, &self->rangeDataReady);
+	GPIO_PinState intpin = HAL_GPIO_ReadPin(self->intPort, self->intPin);
+	if (intpin == GPIO_PIN_RESET) {
+		VL53L1X_GetRangeStatus(self->op_addr, &self->rangeStatus);
+		VL53L1X_GetDistance(self->op_addr, &self->distance);
+		object_detection(self);
+
+		VL53L1X_ClearInterrupt(self->op_addr);
+	}
 }
 /* USER CODE END PFP */
 
@@ -272,6 +316,7 @@ int main(void)
   MX_TIM1_Init();
   MX_TIM2_Init();
   /* USER CODE BEGIN 2 */
+  DWT_Init();
   //ToF sensors intialization
   // Start UART for BLE
   rx_status = HAL_UART_Receive_IT(&huart1, &rx_byte, 1);
@@ -280,16 +325,17 @@ int main(void)
   HAL_GPIO_WritePin(ToF_right.shutPort, ToF_right.shutPin, GPIO_PIN_RESET);
   HAL_Delay(10);
 
-
   tofSensorRoutine(ToF_right.init_addr,
   		  	  	   ToF_right.op_addr,
   				   ToF_right.shutPort,
-  				   ToF_right.shutPin);
+  				   ToF_right.shutPin,
+				   ToF_right.roicenter);
   HAL_Delay(10);
   tofSensorRoutine(ToF_left.init_addr,
 		  	  	   ToF_left.op_addr,
 				   ToF_left.shutPort,
-				   ToF_left.shutPin);
+				   ToF_left.shutPin,
+				   ToF_left.roicenter);
 
   // ADC START
   dbg_printf("IR SENSOR INITIALIZATION\n\r");
@@ -310,12 +356,6 @@ int main(void)
   // Start receiving telemetry data
   ML_UARTStartReceive();
 
-  // Set acceleration limit
-//  ML_MasterInstance.command.ML_Left_Acceleration = 5000;
-//  ML_MasterInstance.command.ML_Right_Acceleration = 5000;
-//  while (ML_MainSetMotion(&ML_MasterInstance) != ML_OK){
-//	  HAL_Delay(10);
-//  }
   LF_state = MAIN_STANDBY;
 
 //  startupSound();
@@ -326,6 +366,21 @@ int main(void)
   while (1)
   {
 	  int32_t current_distance;
+	  exec_time_us = exec_cycles / 72.0f;
+	  exec_time_max_us = exec_cycles_max / 72.0f;
+
+	  if (period_cycles != 0)
+	  {
+	      period_us = period_cycles / 72.0f;
+
+	      jitter_us = period_us - 20000.0f;
+
+	      if (jitter_us > jitter_max_us)
+	          jitter_max_us = jitter_us;
+
+	      if (jitter_us < jitter_min_us)
+	          jitter_min_us = jitter_us;
+	  }
 //	  printf("%lu\r\n", ML_MasterInstance.telemetry.DISTANCE);
 	  if (stop_requested == true) {
 		  stop_requested = false;
@@ -353,6 +408,11 @@ int main(void)
 		  lineTrackStartDistance = 0;
 		  ToF_left.detectConfidence = 0;
 		  ToF_left.objectDetected = false;
+
+		  ToF_right.detectConfidence = 0;
+		  ToF_right.objectDetected = false;
+		  VL53L1X_StopRanging(ToF_left.op_addr);
+		  VL53L1X_StopRanging(ToF_right.op_addr);
 		  LF_state = MAIN_STANDBY;
 		  break;
 
@@ -387,8 +447,8 @@ int main(void)
 			  lineTrackStartDistance = ML_MasterInstance.telemetry.DISTANCE;
 			  linePID.integral = 0;
 			  linePID.prev_error = 0;
-			  ML_MasterInstance.command.ML_Left_Acceleration = 1500;
-			  ML_MasterInstance.command.ML_Right_Acceleration = 1500;
+			  ML_MasterInstance.command.ML_Left_Acceleration = 1000;
+			  ML_MasterInstance.command.ML_Right_Acceleration = 1000;
 			  HAL_Delay(500);
 			  LF_state = MAIN_RUN;
 		  }
@@ -399,28 +459,42 @@ int main(void)
 
 		  current_distance = ML_MasterInstance.telemetry.DISTANCE;
 		  if ((current_distance - lineTrackStartDistance) <= 1900) {
-			  LF_ACCEL = 1000;
+			  LF_ACCEL = 800;
 			  LF_RPM = 400;
 			  linePID.Kp = STRAIGHT_KP;
 		  }
 		  else if ((current_distance - lineTrackStartDistance) <= 3900) {
-			  LF_ACCEL = 1500;
+			  LF_ACCEL = 800;
 			  LF_RPM = 320;
 			  linePID.Kp = CURVE_KP;
 		  }
 		  else {
 			  linePID.Kp = STRAIGHT_KP;
-			  LF_ACCEL = 2000;
+			  LF_ACCEL = 1000;
 			  LF_RPM = 250;
 
+			  // Reset left sensor detection
 			  ToF_left.rangeStatus = 0;
+			  ToF_left.rangeDataReady = 0;
 			  ToF_left.detectConfidence = 0;
 			  ToF_left.objectDetected = false;
+
+			  // Reset right sensor detection
+			  ToF_right.rangeStatus = 0;
+			  ToF_right.rangeDataReady = 0;
+			  ToF_right.detectConfidence = 0;
+			  ToF_right.objectDetected = false;
+
 			  objectDetectDistance = ML_MasterInstance.telemetry.DISTANCE;
-			  VL53L1X_StartRanging(ToF_left.op_addr);
+
+			  if (VL53L1X_StartRanging(ToF_left.op_addr) == 0 ) {
+				  printf("L ok\n");
+			  }
+			  if (VL53L1X_StartRanging(ToF_right.op_addr) == 0 ) {
+				  printf("R ok\n");
+			  }
 			  LF_state = MAIN_OBJECT_SCAN;
 		  }
-
 
 		  break;
 
@@ -428,17 +502,27 @@ int main(void)
 		  enableMotion = true;
 		  current_distance = ML_MasterInstance.telemetry.DISTANCE;
 
-		  VL53L1X_CheckForDataReady(ToF_left.op_addr, &ToF_left.rangeDataReady);
-		  if (ToF_left.rangeDataReady) {
-			  ToF_left.rangeDataReady = 0;
-			  VL53L1X_GetRangeStatus(ToF_left.op_addr, &ToF_left.rangeStatus);
-			  VL53L1X_GetDistance(ToF_left.op_addr, &ToF_left.distance);
+		  if (HAL_GetTick() - tof_poll_tick >= 2)
+		  {
+		      tof_poll_tick = HAL_GetTick();
 
-			  object_detection(&ToF_left);
-			  VL53L1X_ClearInterrupt(ToF_left.op_addr);
+		      if (tof_poll_side == false)
+		          tof_update(&ToF_left);
+		      else
+		          tof_update(&ToF_right);
+
+		      tof_poll_side = !tof_poll_side;
+//		      tof_update(&ToF_left);
+//		      tof_update(&ToF_right);
 		  }
 
 		  if ((current_distance - objectDetectDistance) >= 250) {
+			  if (ToF_left.objectDetected == true && ToF_right.objectDetected == true) {
+				  stop_requested = true;
+				  printf("Blocked\n");
+				  break;
+			  }
+
 			  if (ToF_left.objectDetected == true) {
 				  for (uint8_t i = 0; i < sensor_count / 2; i++) {
 					  line_sensor.weights[i] = weight_straight[i] * TRIM_RATIO;
@@ -485,13 +569,17 @@ int main(void)
 		  enableMotion = true;
 		  current_distance = ML_MasterInstance.telemetry.DISTANCE;
 		  if ( (current_distance - branchStartDistance) <= 700) {
-			  LF_ACCEL = 1000;
+			  LF_ACCEL = 800;
 			  LF_RPM = 300;
 		  }
 
 		  else {
-			  LF_ACCEL = 1000;
+			  LF_ACCEL = 800;
 			  LF_RPM = 350;
+		  }
+		  if((current_distance - branchStartDistance) >= 2000) {
+			  LF_ACCEL = 600;
+			  LF_RPM = 0;
 		  }
 
 		  if( ((current_distance - branchStartDistance) >= 1000) && line_sensor_eol(&line_sensor) ) {
@@ -524,7 +612,7 @@ int main(void)
 	    }
 	}
 
-//	if ((HAL_GetTick() - telemetry_timing) >= 500) {
+//	if ((HAL_GetTick() - telemetry_timing) >= 2000) {
 //	  VBAT = getVBAT();
 //	  printf("Bat: %uV %uV\n", VBAT, ML_MasterInstance.telemetry.VBAT);
 //	  telemetry_timing = HAL_GetTick();
@@ -650,14 +738,15 @@ uint8_t getVBAT() {
 /*
  *  ========= ToF Sensor Routines ==========
  * */
-void tofSensorRoutine(uint16_t dev, uint8_t newDev, GPIO_TypeDef* shutPort, uint16_t shutPin) {
+void tofSensorRoutine(uint16_t dev, uint8_t newDev, GPIO_TypeDef* shutPort, uint16_t shutPin, uint8_t roicenter) {
 	dbg_printf("TOF SENSOR ROUTINE\n");
 	uint8_t tofBootState = 0;
 	uint8_t Timeout = 0;
 
 	HAL_GPIO_WritePin(shutPort, shutPin, GPIO_PIN_RESET); // Power cycling the sensor to reset address
-	HAL_Delay(2);
+	HAL_Delay(10);
 	HAL_GPIO_WritePin(shutPort, shutPin, GPIO_PIN_SET);
+	HAL_Delay(10);
 
 	dbg_printf("Checking boot state\n");
 	while(tofBootState == 0) {
@@ -686,13 +775,16 @@ void tofSensorRoutine(uint16_t dev, uint8_t newDev, GPIO_TypeDef* shutPort, uint
 	dbg_printf("Set Distance Mode status: 0x%x\n", VL53L1X_status);
 	VL53L1X_status = VL53L1X_SetTimingBudgetInMs(newDev, 33);
 	dbg_printf("Set timing budget status: 0x%x\n", VL53L1X_status);
-	VL53L1X_status = VL53L1X_SetInterMeasurementInMs(newDev, 33);
+	VL53L1X_status = VL53L1X_SetInterMeasurementInMs(newDev, 40);
 	dbg_printf("Set InterMeasurement status: 0x%x\n", VL53L1X_status);
+	VL53L1X_status = VL53L1X_SetInterruptPolarity(newDev, 0);
+	dbg_printf("Set interrupt status: 0x%x\n", VL53L1X_status);
 
 	VL53L1X_status = VL53L1X_SetROI(newDev, 4, 8);
 	dbg_printf("Set ROI status: 0x%x\n", VL53L1X_status);
-	VL53L1X_SetROICenter(newDev, 179);
-	VL53L1X_SetSignalThreshold(newDev, 256);
+	VL53L1X_status = VL53L1X_SetROICenter(newDev, roicenter);
+	dbg_printf("Set ROI center: 0x%x\n", VL53L1X_status);
+	VL53L1X_status = VL53L1X_SetSignalThreshold(newDev, 256);
 	dbg_printf("Set SigThresh status: 0x%x\n", VL53L1X_status);
 
 //	VL53L1X_status = VL53L1X_SetDistanceThreshold(dev, 700, 800, 3, 0);
@@ -755,7 +847,7 @@ bool mainCalibrateSequence() {
 
 void object_detection(ToF_sensor *self) {
     if ((self->rangeStatus == 0 || self->rangeStatus == 1 )&&
-    		self->distance>= 700 && self->distance <= 900)
+    		self->distance>= 700 && self->distance <= 1000)
     {
         if (self->detectConfidence < 5)
             self->detectConfidence++;
@@ -768,8 +860,18 @@ void object_detection(ToF_sensor *self) {
 }
 
 void HAL_TIM_PeriodElapsedCallback(TIM_HandleTypeDef *TIM) {
+
 	if (TIM->Instance == TIM2) {
+		uint32_t start = DWT->CYCCNT;
 //	ML_MainConnectionUpdate(&ML_MasterInstance.connection, HAL_GetTick());
+		if (jitter_initialized)
+		    {
+		        period_cycles = start - prev_tick;
+		    }
+
+		prev_tick = start;
+		jitter_initialized = 1;
+
 		switch (LF_state)
 		{
 		case MAIN_CALIBRATE:
@@ -796,6 +898,13 @@ void HAL_TIM_PeriodElapsedCallback(TIM_HandleTypeDef *TIM) {
 			ML_MasterInstance.command.ML_Left_Velocity = target_rpm_L;
 			ML_MasterInstance.command.ML_Right_Velocity = target_rpm_R;
 			break;
+		}
+
+		exec_cycles = DWT->CYCCNT - start;
+
+		if (exec_cycles > exec_cycles_max)
+		{
+			exec_cycles_max = exec_cycles;
 		}
 
 	}
